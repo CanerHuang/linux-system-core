@@ -1,0 +1,19 @@
+# /etc/logrotate.d/systemcore — the daemon's log, which the unit appends
+# stdout and stderr to (StandardOutput=append:). install.sh and update.sh put
+# it here, the path changed to the installation's, when the host has
+# logrotate.
+#
+# copytruncate: systemd holds the file open for as long as the daemon runs,
+# and appends to it; the file is copied and then emptied in place, so the
+# daemon keeps writing to it with no restart or signal. What the daemon
+# writes between the copy and the truncation is lost.
+/opt/systemcore/running/log/systemcore.log {
+    weekly
+    maxsize 50M
+    rotate 8
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+}

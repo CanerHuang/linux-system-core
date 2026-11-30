@@ -1,0 +1,777 @@
+# systemcore.toml — 唯讀啟動參數。daemon 永遠不會寫回這個檔。
+#
+# 通則：所有清單型欄位都不接受重複值，載入時直接報錯，訊息會指出第二次出現的位置與
+# 它重複的那一筆。含 stop_services、targets，以及 setting 側的 ips、sources、
+# nameservers、search、route。[monitor.disk.*] 的 mount 不是清單，但跨表格同樣不得重複。
+#
+# 比對的是「值」而不是字面字串：帶 IP 的那幾個比對解析後的位址，所以
+# 2001:db8::1/64 與 2001:0DB8:0000::1/64 算同一筆；search 不分大小寫，
+# corp.example 與 CORP.Example 算同一筆；route 沒有名字，由 destination /
+# gateway / interface 三者共同識別。
+#
+# 設定分兩份：
+#   systemcore.toml          唯讀。部署時就固定的結構：unit 名稱、樣板位置、規則的
+#                            protocol/port、vars 的型別宣告。
+#   systemcore-setting.toml  可寫。執行期狀態：enabled、ips、sources、vars 的值。
+#                            由 gRPC 變更並原子寫回。
+#
+# [default_setting] 是後者的**種子**，只在 setting 檔不存在時使用一次（首次啟動，
+# 或操作者刪檔重置）。之後 setting 檔就是唯一權威，gRPC 的變更不會回流到這裡。
+#
+# `control` 這個旗標貫穿全檔，語意一致：**允許不允許透過 gRPC 改動**。
+# control = false 不代表功能關閉 —— 開機時照樣套用設定，只是不接受遠端變更。
+
+
+[server.grpc]
+# 兩個 listener 都是「留空 = 不開」，至少要開一個。可以同時開：TCP 給遠端，
+# UDS 給本機的 proxy / CLI。
+#
+#   listen       TCP。host:port，host 是 IP 字面值或留空（綁所有介面）。不接受名字，
+#                連 localhost 都不行：名字要解析才能綁，daemon 起不起來就變成看 DNS。
+#   unix_socket  UDS 的 socket 檔路徑。絕對路徑且正規形式，規則同 [paths]。
+#                socket 檔是 daemon 自己建的，所以載入期不查存在性，只查字串形狀，
+#                跟 [service.*].config 同一個道理；啟動時會先刪掉上次殘留的檔。
+#                出廠值放在 /run/systemcore，那是 unit 檔的 RuntimeDirectory，由
+#                systemd 在啟動前建好；不經 systemd 手動執行 daemon 時要先自己建。
+#                systemcorectl 預設連的就是這個路徑。
+#
+# [server.grpc.tls] 只管 TCP，對 UDS 不生效。本機連線的信任邊界是檔案系統：
+# 誰能對 socket 檔寫入，誰就能連，由下面兩個欄位決定。daemon 以 root 跑，
+# 預設 umask 下建出來的 socket 只有 root 連得上，要讓 nginx 這類服務連進來
+# 就得把群組設成它的群組。
+#
+#   unix_socket_mode   socket 檔權限，八進位字串。0660 = 擁有者與群組可連，其他人不行。
+#   unix_socket_group  socket 檔群組。留空 = 不改，維持 daemon 的主要群組。
+#                      有值就必須是機器上存在的群組，載入期檢查 —— 跟 zoneinfo_dir
+#                      一樣是部署時的事實。unix_socket 留空時這兩個欄位被忽略。
+#
+# reflection = true 開啟 gRPC server reflection，兩個 listener 都開：grpcurl 這類工具
+# 不帶 proto 就能列出與呼叫整個 API。它揭露的是 API 的全部介面；TCP 是 plaintext 時
+# 開啟，網路上連得到這個埠的人都看得到，要開請搭配 tls / mtls 或只在 UDS 上用。
+#
+# 兩個 listener 都有標準的 gRPC health 服務，狀態一致：
+#   ""                    整體。API 起來後就是 SERVING，表示可以連上來修。
+#   systemcore.converge   機器是否在設定上：開機收斂每一步都成功為 SERVING，任何一步
+#                         失敗為 NOT_SERVING；之後整份重新收斂（ConfigImport、
+#                         ConfigResetToDefault）成功改回 SERVING，單一項目的 Set 不改它。
+#                         變更失敗、退回舊設定也失敗時設成 NOT_SERVING。
+#   daemon 開始關閉時兩個都變 NOT_SERVING。
+listen            = ":30051"
+unix_socket       = "/run/systemcore/systemcore.sock"
+unix_socket_mode  = "0660"
+unix_socket_group = ""
+reflection        = false
+
+[server.grpc.tls]
+# mode 決定 TCP listener 的傳輸安全，三選一；留空或整行不寫等於 plaintext。
+# listen 留空（只開 UDS）時整個 [server.grpc.tls] 都用不到，一律忽略。
+#   plaintext  明文。不讀任何憑證檔。
+#   tls        單向 TLS，只驗伺服器。讀 cert + key。
+#   mtls       雙向 TLS。讀 cert + key + client_ca，沒帶有效客戶端憑證的連線
+#              在握手階段就被拒。
+#
+# 模式是明寫的，不由欄位有沒有值推斷。安全姿態不能靠「少寫一行」靜默降級：
+# 本來要 mtls、除錯時把 client_ca 清空，若靠推斷就會變成接受任何客戶端的 tls；
+# 明寫 mode = "mtls" 時同樣的動作會在載入期報錯。
+#
+# 三個路徑欄位可以一直留著值，不必隨 mode 切換而清空。只有該 mode 用到的欄位才會
+# 被讀取與驗證（必填、檔案存在）；用不到的欄位一律忽略，有值也不報錯。這樣在
+# plaintext 與 tls / mtls 之間切換只要改 mode 一個字，憑證路徑不用來回搬。
+#
+# client_ca 是 PEM，可以串接多張 CA。
+#
+# 憑證輪替不用重啟：每次握手前 stat cert、key、client_ca（跟著符號連結走，ACME 換連結
+# 也算），有變就重讀。新檔讀不進來（例如 cert 換了、key 還沒換）時沿用舊的並記一行
+# ERROR，下一次握手再試；兩個都換好之後的第一個握手就用新的。
+mode      = "plaintext"
+cert      = ""
+key       = ""
+client_ca = ""
+
+[server.grpc.keepalive]
+# 連線閒置多久後主動送 keepalive ping 探活。
+time = '10s'
+# 送出 ping 後等待回應的逾時，逾時未收到回應即斷線。
+timeout = '3s'
+# 允許 client 端 keepalive ping 的最短間隔，過於頻繁會被視為違規而中斷連線。
+min_time = '5s'
+
+[system.cmd]
+# 執行外部命令（systemctl / iptables）的逾時。啟動慢的 unit 需要放寬。
+timeout = "5s"
+
+[system.power]
+# SystemReboot / Poweroff 先回 OK，延遲這段時間才真的呼叫 systemctl，
+# 讓回應有機會在連線中斷前送達呼叫端。
+delay = "1500ms"
+
+[log]
+level = "info"
+
+# 全域系統路徑：外部工具，以及 systemCore 直接擁有的 /etc 檔案。
+# 個別服務的樣板與產出路徑不在這裡，在各自的 [service.*]。
+#
+# 這裡（以及 [firewall] 的四個工具路徑、[service.*].config）全部必須是絕對路徑。
+# 裸名字如 "systemctl" 會讓 exec.Command 走 LookPath 去查 $PATH —— 跑到哪個 binary
+# 就變成由 systemd unit 繼承的環境決定，而不是由這個檔決定；相對路徑則是同樣的問題，
+# 只是改成看 WorkingDirectory。兩者都是正規形式，光靠「Clean 後不變」擋不掉。
+# 例外是 [service.*].template：它版控在專案裡，本來就相對 WorkingDirectory。
+#
+# state_dir 是 systemCore 自己記錄主機狀態的目錄，現在放的是接管紀錄 takeover.toml：
+# 啟動時接管網路，mask 或 disable 了哪些 unit、把哪個 resolv.conf 連結換成一般檔案，
+# 都在動手之前記在這裡，`systemcore -release` 照它還原後刪掉。目錄不存在時由 daemon
+# 建立（root、0755）；這一行拿掉等於 "/var/lib/systemcore"。紀錄寫不進去時，那一項
+# 就不動，而不是做了卻沒記：啟動時接管網路管理程式因此停下，daemon 不啟動；
+# resolv.conf 的接管記一筆 ERROR，維持原狀。在實驗室用 [paths] 把 systemCore 導到暫存
+# 目錄時，state_dir 也要一起導過去，否則測試的接管會記進這台主機真正的紀錄。
+[paths]
+systemctl      = "/bin/systemctl"
+resolv_conf    = "/etc/resolv.conf"
+hostname_file  = "/etc/hostname"
+hosts_file     = "/etc/hosts"
+zoneinfo_dir   = "/usr/share/zoneinfo"
+timezone_file  = "/etc/timezone"
+localtime_file = "/etc/localtime"
+state_dir      = "/var/lib/systemcore"
+
+# 兩個 interval 各管一件事：cpu_sample_interval 是讀 /proc 的頻率，也是
+# MonitorResourceStream 推送的頻率（每次取樣就推一筆）；service_check_interval 是
+# systemctl 健康取樣的頻率，ServiceListStream 在每次取樣後推送。
+#
+# 下限都是 1s。/proc 的計數器在一秒內不會有意義的變化，設成幾毫秒只會讓取樣與
+# systemctl 輪詢空轉；0 更糟，那是把迴圈變成 busy wait。
+[monitor]
+cpu_sample_interval    = "1s"
+service_check_interval = "20s"
+
+# 一個 [monitor.disk.<alias>] = 一顆要回報用量的磁碟。表格鍵是邏輯別名，mount 是實際
+# 掛載點 —— 跟 [network.interface.<alias>] 的 device 是同一個形狀。別名是給前端顯示
+# 與識別用的，掛載點搬家（/data 改到 /opt/...）前端不用跟著改。回報順序照這裡的宣告
+# 順序。
+#
+# 用表格不用陣列，是因為磁碟有天然的唯一名稱（陣列只給沒有名字的東西，見 route）。
+# alias 重複會被 TOML 解析器直接擋下；alias 限 1–32 字元的英數與 - _。
+#
+# mount 會餵給 statfs。必須是絕對路徑且為正規形式，理由跟 [paths] 一樣，但症狀不同：
+# 相對路徑不會報錯，它會 statfs 到 WorkingDirectory 底下某個檔案系統，回報一個看起來
+# 正常但錯的數字（"../.." 會答出根目錄的容量）；而 "/"、"//"、"/." 是同一個檔案系統
+# 的三種寫法，會變成前端上兩列一模一樣的碟。兩個 alias 指向同一個 mount 也因此被拒絕，
+# 錯誤訊息會指出兩個 alias。
+#
+# 一顆都不宣告是合法的，意思是這台機器不回報磁碟用量。跟 ip6tables 留空代表不管 v6
+# 是同一個慣例。
+#
+# 存不存在刻意不檢查：/opt 底下的目錄在開機時可能還沒掛上，sampler 每輪都會重讀；
+# 讀不到的那一輪會回報零位元組而不是報錯。
+[monitor.disk.system]
+mount = "/"
+
+
+# ---- 網路介面 ----
+#
+# 這個檔只放限制與替代名稱：實體網卡叫什麼、能不能改、vlan / bridge 開放幾個、哪些
+# 裝置要列出來。vlan / bridge 的定義與所有 ips / mtu 都在可寫的 setting（下面
+# [default_setting.network.interface.*] 是它的種子）。
+#
+# 使用者看到的介面 = 有替代名稱的網卡 + [network.discover] 列出的其餘裝置（用原本的
+# 名稱）+ setting 裡的 vlan / bridge。沒有替代名稱的裝置，在使用者設定它之前 systemCore
+# 不碰它（不 up、不動位址）；設定過、或被拿去當 vlan 的 parent / bridge 的 port，才開始管。
+#
+# 出廠情境對應的寫法：
+#   出廠就有 vlan / bridge，使用者還能再加   default_setting 寫好；max > 0、control = true
+#   出廠只有實體網卡，使用者可以自己加       default_setting 只寫實體；max > 0、control = true
+#   不提供 vlan / bridge                     max = 0
+#   出廠拓樸固定，使用者只能改 IP            default_setting 寫好；control = false
+
+# 實體網卡的替代名稱：[network.physical.<替代名稱>]。有替代名稱的網卡，對外（gRPC、
+# setting、route、vlan 的 parent、bridge 的 ports）一律只用替代名稱，原本的名稱不會
+# 出現，也不能拿原本的名稱去設定它 —— control = false 的護欄因此繞不過去。對應關係只
+# 寫在這個檔，setting 與匯入都改不到。要鎖住某張網卡，就給它一個替代名稱並寫
+# control = false。
+#
+#   device   機器上的網卡名稱。啟動時必須存在，否則中止啟動 —— 那通常是寫給別台機器
+#            的設定，在停掉其他網路管理程式之後才發現，機器就連不上了。
+#   control  能不能經 gRPC 改這張網卡的 ips 與 mtu，以及能不能把它放進 bridge。不寫 =
+#            true。mgmt 寫 false 可以避免從管理介面把自己鎖在外面。
+#
+# 替代名稱與 device 用同一條命名規則：1–15 字元（IFNAMSIZ - 1）、首字元是英文字母、
+# 其餘只能是英數與 - _ 點。eth0、enp6s18、br-lan、bond0、eth0.100、veth1a2b 都符合。
+# 這比核心本身嚴：核心的 dev_valid_name() 只擋 / : 空白、. 與 ..、以及過長的名字，
+# ip link add name 'a;b' 真的建得出來；白名單同時也擋掉 %（核心的自動編號格式字元，
+# eth%d → eth0）與非 ASCII（全形數字、emoji 對核心來說都是合法網卡名）。
+#
+# 注意 eth0:1 不是網卡，是位址的 label —— 核心不允許建立含 : 的 link，查詢只會得到
+# no such device。一張網卡要多個 IP 就寫進 ips 陣列，那正是 ips 是陣列的原因。
+#
+# 同一張 device 不可以有兩個替代名稱：另一個名稱指向同一張卡、control = true，就照樣
+# 改得到 control = false 的那張網卡。替代名稱撞到機器上另一張網卡原本的名稱時，替代
+# 名稱優先，那張網卡無法設定，啟動時 log 會記一行 WARN。
+#
+# 一個都不寫也可以：那就只有 [network.discover] 列出的裝置。
+[network.physical.mgmt]
+device  = "eth0"
+control = true
+
+# 沒有替代名稱的裝置，哪些要列出來讓使用者設定。有替代名稱的網卡、以及 setting 裡
+# 由 systemCore 建立的 vlan / bridge，不受這裡影響。只有列出來的才能被 NetworkSet、
+# 才能當 vlan 的 parent 或 bridge 的 port。
+#
+# kinds 是種類的篩選。空清單（或不寫）= 不篩選，機器上的裝置全部列出；有寫就只列出
+# 這幾種。常用的值：
+#   physical   實體網卡（核心沒有標種類，也不是 loopback）
+#   loopback   lo
+#   bridge     bridge，包含別的程式建的（如 docker0）
+#   vlan       802.1Q 子介面
+#   bond       bonding
+#   veth       veth（容器裡的網卡多半是這種）
+#   dummy / tun / wireguard / macvlan / vxlan ……   其餘寫核心的種類名稱原文
+# 每個核心能建立的種類不同，這裡只檢查字串的形狀，打錯字不會被擋。機器上每個沒有
+# 替代名稱的裝置是哪一種、有沒有被列出、沒列出的原因，systemCore 啟動時記在 log 的
+# 一行 INFO 裡，照那一行挑就對了。只想讓使用者看到實體網卡就寫 kinds = ["physical"]。
+#
+# hide 是不要出現的裝置名稱，種類符合也不列。可以寫完整名稱，或以 * 結尾表示
+# 「這個開頭的都算」（如 "veth*"、"br-*"）；只寫 "*" = 沒有替代名稱的一律不列，
+# 使用者只看得到有替代名稱的網卡。hide 只管機器上現成的裝置，setting 裡的 vlan /
+# bridge 不受影響。
+# 空清單（或不寫）= 不隱藏。
+#
+# ⚠ 列出來的裝置一旦被設定，就只留設定裡的位址。kinds 不寫或含 bridge 時 docker0 會
+#   出現，對它設定會清掉 docker 配給它的位址。不想讓這類裝置出現，用上面兩個清單擋。
+[network.discover]
+kinds = []
+hide  = []
+
+# vlan / bridge 的限制。
+#   max      setting 裡最多幾個。0 = 不開放：setting 出現這一種就拒絕，gRPC、匯入、
+#            手改設定檔都一樣。
+#   control  能不能經 gRPC 新增、刪除這一種介面，或改它的拓樸（parent / vlan_id /
+#            ports）。false 時 setting 裡現有的照樣套用，ips、mtu 與啟用停用也還是
+#            能經 gRPC 改。不寫 = true。匯入與重置不受 control 限制，跟網卡的 control
+#            一樣；要完全不開放用 max = 0。
+# 整張表不寫 = max 0，不開放。
+#
+# vlan / bridge 由 netlink 建立，不需要 vlan、bridge-utils 套件。bridge 用核心的預設
+# 值：沒有開 STP，把接到同一台交換器的兩個 port 橋在一起會形成迴圈；MAC 取 port 中
+# 最小的那個。
+[network.vlan]
+max     = 16
+control = true
+
+[network.bridge]
+max     = 4
+control = true
+
+
+# 接管對象：systemCore 開始設定網卡之前，先讓機器上其他會動網卡的程式停手，依宣告
+# 順序處理。
+#
+#   unit    systemd unit 名稱，規則同 [service.*]。寫成樣板形式 xxx@.service 表示
+#           「systemCore 管的每一張網卡各一個實例」，例如 ifup@eth0.service；網卡開始
+#           被管時也會套用。不可以是某個 [service.*] 的 unit。
+#   action  disable  拿掉開機啟動（已經 disable 的不動）
+#           mask     連 generator、別的 unit 的 Requires=、socket activation 都擋掉
+#                    （已經 mask 的不動）
+#   stop    要不要把正在跑的停掉。不寫 = false。mask 是先 mask 再停，disable 是先停
+#           再 disable。
+# 機器上沒有的 unit 直接略過，log 記一行 DEBUG（條目名稱與 unit），打錯名稱時從這裡
+# 查（樣板的 mask 例外：實例沒安裝也照樣 mask，之後才裝也起不來）。整段不寫 = 什麼都不接管，啟動時記一行 WARN；其他網路管理程式若還在跑，
+# 會跟 systemCore 互相改網卡。接管沒有反向操作，移除 systemCore 不會自動恢復。
+[network.takeover.networkmanager]
+unit   = "NetworkManager.service"
+action = "disable"
+stop   = true
+
+[network.takeover.network-manager]
+unit   = "network-manager.service"       # 同一個程式在舊版發行版的名稱
+action = "disable"
+stop   = true
+
+[network.takeover.ifupdown]
+unit   = "networking.service"
+action = "disable"
+stop   = false      # 停它會執行 ifdown -a，拆掉所有網卡的設定，包含正在連線的那張
+
+[network.takeover.networkd]
+unit   = "systemd-networkd.service"
+action = "mask"     # netplan 每次開機都會把它重新啟用，disable 擋不住
+stop   = true
+
+[network.takeover.ifupdown-hotplug]
+unit   = "ifup@.service"                 # 每張納管的網卡一個實例
+action = "mask"
+stop   = false      # 停它會對那張網卡執行 ifdown
+
+# 核心的網路參數（/proc/sys/net）分兩類：這裡的 [network.kernel] 是整台機器的，每張
+# 介面自己的 ip_forward、accept_ra、disable_ipv6 寫在 setting 的介面條目（見下面
+# [default_setting] 的說明）。每一項都可以不寫，不寫 = systemCore 不碰，維持系統原本
+# 的值（由發行版與映像檔決定，例如 rp_filter 在 Ubuntu 是 2、在 Debian 是 0）。值就是
+# 核心的數字，跟 sysctl 看到的一樣。把某一項拿掉不會把值改回去，重開機才回到系統的值。
+#
+# [network.kernel] 是改變設備功能的四項，由出廠的人決定，gRPC 改不到：
+#
+#   ipv6_forwarding              0 關、1 開。IPv6 轉送，核心只有整機一個開關，寫到 all。
+#                                開了之後 accept_ra = 1 的介面不再接受路由器通告，要收就
+#                                設 2（這個組合每次收斂記一行 WARN）。
+#   rp_filter                    反向路徑檢查（IPv4）。0 關、1 嚴格、2 寬鬆。有兩條以上
+#                                對外線路時用 2 或 0，嚴格會丟掉從備援線進來的封包。
+#   ignore_routes_with_linkdown  1 = 沒有 carrier（沒接線）的網卡上的路由不使用，IPv4 與
+#                                IPv6 都寫。主備兩條路由靠這個在主線拔線時改走備援。
+#   keep_addr_on_down            1 = 網卡 down 時保留 IPv6 位址（路由一樣會被刪）。
+#
+# ipv6_forwarding 以外的三項寫到 all、default 與機器上每一個裝置，包含別的程式的
+# （docker0 等）：rp_filter 實際生效的是 all 與裝置值較大的那個，三處寫成同一個值整台
+# 才一致；之後新建的裝置從 default 繼承。寫入時機：啟動時最先寫、每次經 gRPC、匯入或
+# 重置改設定時，以及介面重新出現時寫到那張介面。不持續監看：別的程式事後改掉，要等
+# 下一次寫入才改回來。寫入失敗記 ERROR，不會擋住啟動或設定變更。
+#
+# 出廠不寫這一段。寫法：
+#
+#   [network.kernel]
+#   ipv6_forwarding             = 0
+#   rp_filter                   = 2
+#   ignore_routes_with_linkdown = 1
+#   keep_addr_on_down           = 0
+
+
+# ---- 受管理的服務 ----
+#
+# 一個 [service.<name>] = 一個受 systemCore 看管的 systemd 服務。宣告在這裡的一律納入
+# 健康取樣與 ServiceList；control 只決定能不能被操作。要新增純監看的對象，
+# 加一塊 name/unit、control = false 即可，不必改程式。
+#
+#   unit      systemd unit 名稱，必須寫完整後綴（.service / .socket / .timer）
+#   template  版控在專案裡的樣板，相對 WorkingDirectory
+#   config    systemCore 產生並整檔覆寫的實際設定檔，絕對路徑
+#
+# template 與 config 的檢查是不對稱的，這是刻意的：
+#   template  必須存在，而且必須是普通檔案（用 os.Lstat，所以符號連結會被擋，不會
+#             被跟過去）。unit / device / mount 不查存在性是因為它們描述的是
+#             機器；template 不一樣，它跟執行檔一起版控在專案裡，不見就是安裝壞了。
+#             擋 symlink 是因為渲染器會把樣板內容寫進服務的設定檔 —— 一條指到專案外
+#             的連結，等於多了一條把任意可讀檔案複製到機器上的路。
+#   config    完全不碰檔案系統，只過字串形狀的規則 —— 絕對路徑、正規形式、不含
+#             shell 元字元。它是 systemCore 要產生的檔，新機器上本來就不存在。
+#
+# template 與 config 成對出現：兩者皆有 = 這個服務有設定檔要產生；兩者皆無 = 沒有
+# （如 ssh，只做 start/stop）。
+#
+# unit 會直接成為 systemctl 的參數（exec 參數列，不經過 shell），所以載入時有幾條
+# 硬規則。它們擋的不是 shell 注入，而是 systemctl / systemd 自己會對那個位置的
+# 參數做的事：
+#
+#   1. 不可以 '-' 開頭 —— systemctl 在動詞後面仍然解析選項。"--version" 會印版本，
+#      "-H <host>" 會把整個操作轉到遠端機器。
+#   2. 只能是英數與 : - _ . @ —— glob 是 systemd 自己展開的，不需要 shell：
+#      systemctl stop '*' 會停掉所有已載入的 unit。這條同時擋掉空白、控制字元、
+#      斜線。
+#   3. 必須是 .service / .socket / .timer —— "reboot.target" 是可定址的 unit 名，
+#      放行它等於讓服務的啟用/停用變成重開機按鈕。
+#   4. 最長 255 字元（systemd 自己的上限，unit 名就是檔名）。
+#   5. 同一份設定內不可重複 —— 兩個 service 指向同一個 unit 會互相打架。
+#
+# getty@tty1.service 這種 instance unit 可以用；樣板本身（getty@.service）不行，
+# 因為沒有東西可以啟動。
+#
+# 存在性刻意不檢查：unit 有沒有安裝是機器的執行期事實，在這裡擋會讓服務還沒佈署
+# 的機器起不來。
+
+[service.ssh]
+unit    = "ssh.service"
+control = true
+
+[service.snmp]
+unit     = "snmpd.service"
+control  = true
+template = "./template/snmpd.conf"
+config   = "/etc/snmp/snmpd.conf"
+
+# ---- vars 的型別宣告 ----
+#
+# vars 的「值」在 systemcore-setting.toml，這裡宣告它的「型別」。
+# 分開放是刻意的：規則若跟著值住進可寫的檔案，一次 ConfigImportB64 就能把它改鬆或刪掉。
+#
+#   type      string / token / int / bool / port / ip / ipv4 / ipv6 / cidr
+#             domain / host（= domain 或 ip）/ path / duration / enum
+#   required  預設 false
+#   min / max 數值範圍，或字串長度
+#   values    enum 用
+#   pattern   正規表達式，最後手段
+#
+# 驗證時機：型別與範圍**不分服務啟停一律檢查**（免得壞值潛伏到啟用那一刻才爆）；
+# required 只在 enabled = true 時檢查（停用的服務不需要完整設定）。
+# setting 出現這裡沒宣告的 var（例如打錯字）一律拒絕。
+
+[service.snmp.vars.community]
+type     = "token"
+required = true
+max      = 32
+
+# 校時服務，使用 systemd-timesyncd：設備只當 client 替自己對時，不對 LAN 提供校時。
+# 需要 systemd-timesyncd 套件（見 README）；在容器裡不會執行。
+# unit 要寫正式名稱 systemd-timesyncd.service，不能寫別名。
+# /etc/systemd/timesyncd.conf.d/ 底下的 drop-in 會蓋過這裡產生的設定，systemCore 不管 drop-in。
+[service.ntp]
+unit     = "systemd-timesyncd.service"
+control  = true
+template = "./template/timesyncd.conf"
+config   = "/etc/systemd/timesyncd.conf"
+
+# 兩個都不是 required：設備不一定需要對時。兩個都留空是合法的，樣板會產生空的
+# NTP=，timesyncd 起得來但不對時。樣板的 FallbackNTP 固定指向連不到的 127.0.0.1：
+# timesyncd 會把空的 FallbackNTP= 換回編譯進去的預設池，所以要給一個值，才不會在
+# 兩台都留空時改去對發行版的公用池。兩台都留空時 timesyncd 的重試間隔從 32 秒起逐次
+# 加倍，最長約 34 分鐘，每次記一行連不上。
+# 有值時 NTP= 以空白分隔，timesyncd 一次只用一台，第一台連不上才換下一台。
+[service.ntp.vars.server1]
+type = "host"
+
+[service.ntp.vars.server2]
+type = "host"
+
+
+# ---- 防火牆 ----
+#
+# control 管的是防火牆功能的總開關（setting 的 [firewall].enabled）能不能被 gRPC 改。
+# 總開關啟用時 INPUT 與 FORWARD 的政策是 DROP：沒有規則放行的埠一律關閉，經過這台
+# 機器、不是給它自己的封包，沒有 forward / dnat 規則或 bridge 放行的一律擋掉。關閉時
+# 先把政策打開，再拆掉 systemCore 的所有鏈，位址轉換也跟著停。別的程式（docker 等）
+# 自己的鏈與規則不受影響，systemCore 的跳躍一律接在它們後面。
+#
+# 要不要管 IPv6 由 ip6tables 路徑決定：留空或不寫 = 不管 v6。啟動時另會探測
+# ip6tables 是否可用（核心以 ipv6.disable=1 開機時會失敗），探測不過就跳過 v6。
+[firewall]
+control           = true
+iptables          = "/usr/sbin/iptables"
+iptables_restore  = "/usr/sbin/iptables-restore"
+ip6tables         = "/usr/sbin/ip6tables"
+ip6tables_restore = "/usr/sbin/ip6tables-restore"
+
+# 一個 [firewall.input.<name>] = 一組本機開放埠的規則（filter 表 INPUT 鏈）。有哪些
+# 埠由這個檔決定；使用者經 gRPC 只能開關每一條、改來源、介面，以及範圍型規則的埠。
+#
+#   protocol    tcp、udp、sctp 或 icmp。sctp 的寫法跟 tcp / udp 一樣（port 或 ports、
+#               interfaces、sources），核心需要 xt_sctp 模組（iptables 會自己載入）。
+#   port        固定的埠。
+#   ports       與 port 二選一：這個服務可以用的埠，每一項是一個埠或 "起-迄"，例如
+#               ["8000-8999"]。實際開哪個埠（或一小段）由 setting 決定，必須落在這裡面；
+#               範圍外的埠在 gRPC、匯入、手改設定檔時都被拒。icmp 兩個都不寫。
+#   control     false = 不接受 FirewallRuleSet。
+#   interfaces  這個埠最多能開在哪些介面。空清單（或不寫）= 不限制。名稱同
+#               [network.interface.*]（替代名稱、沒有替代名稱的裝置名稱、vlan / bridge
+#               的名稱），以 * 結尾表示「這個開頭的都算」（如 "vlan*"），可以寫出廠時還
+#               不存在的介面；不可以是被替代掉的真實名稱。
+#
+# 同一個協定下，各條啟用的規則實際開的埠不可以重疊（固定的與 setting 選的都算）。
+# 服務實際聽哪個埠（[service.*] 的 vars）與這裡開哪個埠是兩個各自的設定，改一邊時
+# 另一邊要自己改。
+
+[firewall.input.icmp]
+protocol = "icmp"
+control  = true
+
+[firewall.input.ssh]
+protocol = "tcp"
+port     = 22
+control  = true
+
+[firewall.input.snmp]
+protocol = "udp"
+port     = 161
+control  = true
+
+[firewall.input.https]
+protocol = "tcp"
+port     = 443
+control  = true
+
+# 轉送放行（forward）、埠轉送（dnat）、出口位址轉換（snat）三種規則本身在 setting
+# （見 [default_setting] 的說明），使用者可以經 gRPC 新增、修改、刪除；它們描述的是
+# 這台機器周圍的網路，出廠時不會知道。這個檔只放每一種的限制：
+#
+#   max      setting 裡最多幾條。0 = 不開放：setting 出現這一種就拒絕。整張表不寫 = 0。
+#   control  能不能經 gRPC 新增、修改、刪除這一種規則。不寫 = true。匯入與重置不受
+#            control 限制；max 與下面的清單則一律檢查（gRPC、匯入、重置、手改設定檔）。
+#
+# [firewall.forward] 的 interfaces：forward 規則可以用的介面。空清單（或不寫）= 不限制；
+# 有寫就只能用清單上的介面，而且規則的 in 與 out 都要寫出來（不寫代表「不限」，會繞過
+# 這份清單）。名稱寫法同 [firewall.input.*] 的 interfaces，可以用 * 結尾。
+[firewall.forward]
+max        = 32
+control    = true
+interfaces = []                     # 例：["lan", "wan1", "vlan*"]
+
+# [firewall.dnat] 的 ports：埠轉送可以用的對外埠（規則的 port 到 port_end，不是轉過去的
+# to_port）。空清單（或不寫）= 不限制；有寫就只能用清單上的埠，tcp 與 udp 共用。每一項
+# 是一個埠或 "起-迄"，不可重疊；規則是一段範圍時整段都要落在清單裡（可以跨相鄰的兩項）。
+# 不論清單怎麼寫，埠轉送都不可以蓋到這個 daemon 自己的 gRPC 埠（[server.grpc].listen）。
+[firewall.dnat]
+max     = 32
+control = true
+ports   = []                        # 例：[80, 443, "8000-8100"]
+
+# [firewall.snat] 的 interfaces：出口位址轉換可以用的出口介面（規則的 out）。空清單（或
+# 不寫）= 不限制；寫法同 [firewall.forward] 的 interfaces。
+[firewall.snat]
+max        = 8
+control    = true
+interfaces = []                     # 例：["wan1", "wan2"]
+
+
+# ---- 重置動作 ----
+#
+# 一個 [reset.<name>] = 一組「停服務 → 清檔案 → 收尾」的動作。
+#
+#   stop_services  動手前先停掉、並逐一確認已 inactive。只要有一個停不掉就中止：
+#                  不刪任何檔、不重開機、不重啟服務。可以是未在 [service.*] 宣告的
+#                  外部 unit —— 一台機器上不是只有 systemCore 管的東西。
+#                  這些同樣是 systemctl 的參數，所以套用與 [service.*] 的 unit
+#                  完全相同的規則（見上）。stop_services = ["*"] 會被擋下來，
+#                  否則它會在清檔之前先停掉整台機器的服務。
+#   targets        目錄 → 清空內容但保留目錄本身（保住 owner / mode）
+#                  檔案 → 刪除該檔，連同 -wal / -shm / -journal 同名旁檔
+#   reboot         true  → 清完後延遲 [system.power].delay 重開機
+#                  false → 不重開機，只把「原本在跑」的 stop_services 重新啟動
+#
+# ⚠ targets 是這支 daemon 唯一會遞迴刪除的東西。護欄寫死在程式裡，不開放設定：
+#   必須是絕對路徑、正規形式（不得有尾斜線、`//`、`/./`）、不得含 ..、
+#   不得等於 / /etc /usr /var /home 等系統目錄（比對 Clean 後的結果，所以 /etc/.
+#   和 //etc 一樣擋），不含 shell 元字元、空白與控制字元，
+#   且執行前會確認 target 本身不是符號連結（否則清空「目錄內容」會跟著連結跑掉）。
+#
+#   target 是「字面」使用的：resetctl 讀目錄逐項刪除，或刪那個檔案，沒有任何東西會
+#   展開樣式。所以 /data/* 不是「/data 底下全部」，而是一個永遠匹配不到東西的路徑，
+#   整條 target 靜默無效。這種寫法會被擋下來，理由有兩個：它看起來像有意義，以及
+#   保護清單是等值比對 —— /etc 擋得住，/etc/* 擋不住。
+
+[reset.factory]
+stop_services = ["test.service"]
+targets       = ["/data"]
+reboot        = true
+
+
+# ============================================================================
+# [default_setting] —— systemcore-setting.toml 的種子
+#
+# 只在 setting 檔不存在時使用一次。之後 setting 檔就是權威，改這裡不會影響
+# 已經跑起來的機器。這一段的形狀與 setting 檔完全相同。
+# ============================================================================
+
+# 表格的鍵是對外的名稱：替代名稱、沒有替代名稱的裝置原本的名稱，或 vlan / bridge 的
+# 裝置名稱。
+#
+# ips 是混合家族清單：v4 與 v6 位址寫在同一個陣列，由值本身決定家族。
+#
+# mtu 選填。不寫（或寫 0）= 不碰核心的 MTU，維持網卡自己的預設；寫了就在開機時套用，
+# 範圍 68–65536。NetworkGet 回報的是核心的實際 MTU，不是這裡的值，所以 UI 永遠拿到
+# 一個真實數字。透過 gRPC 設過之後要回到「不管」沒有 API 路徑，只能明寫 1500 ——
+# 對乙太網卡那就是預設值，結果相同。
+#
+# enabled 選填，不寫 = true。false 時介面設成 down、systemCore 管的位址拿掉，它的
+# route 不裝；ips / mtu / route 留在設定裡，改回 true 就照原樣套用，mtu 停用時也照樣
+# 套用。實體網卡、vlan、bridge、bridge 的 port 都可以停用；停用 vlan 的 parent 或
+# bridge 本身時，上層的介面不跟著動，交給核心。只有 false 會寫進設定檔。
+#
+# up / down 以這個設定為準：停用的介面被人手動 up 起來會被設回 down，啟用的介面被人
+# down 掉會被拉回 up，約 200 毫秒內。同一張介面一分鐘內被這樣改回超過 5 次，表示有
+# 別的程式一直在改它，systemCore 停止自動改回那張介面的 up / down 並記一行 ERROR
+# （位址與路由照常收斂），直到下一次經 gRPC、匯入或重置改設定，或 daemon 重啟。
+#
+# ip_forward、accept_ra、disable_ipv6 選填，是這張介面在核心的參數
+# （/proc/sys/net/ipv4|ipv6/conf/<裝置>/），值是核心的數字。不寫 = systemCore 不碰，
+# 拿掉也不會改回去；只有寫了的會寫進設定檔。
+#   ip_forward    0 / 1      從這張介面進來的 IPv4 封包能不能被轉送。一來一回是兩個方向，
+#                            兩邊進來的介面都要開才會通。
+#   accept_ra     0 / 1 / 2  IPv6 路由器通告：不收、沒開 IPv6 轉送時才收、一律收。
+#   disable_ipv6  0 / 1      1 = 這張介面關掉 IPv6，它的 ips 與 route 都不可以有 IPv6。
+# 收斂一張介面時，這三項在 up 與加位址之前寫；要開的 ip_forward 等防火牆步驟做完才寫，
+# 要關的照常先寫。防火牆在 setting 裡是啟用的、而最近一次更新失敗時，要開的轉送不寫
+# （記 ERROR），等防火牆更新成功才開。防火牆啟用時 FORWARD 的政策是 DROP，只開轉送不會讓封包通過，還要有
+# 放行規則；防火牆停用時，開了轉送的介面之間就互通。docker 啟動時會把整機的 IPv4 轉送
+# 打開，這裡寫的 0 會被蓋掉，直到下一次收斂（改設定、介面重新出現或 daemon 重啟）。
+# 只寫這三項也算有條目：沒有替代名稱的裝置因此開始被管，它原有而不在 ips 裡的位址會
+# 被清掉。bridge 的 port 也可以寫。出廠不預放，寫法：
+#
+#   [default_setting.network.interface.wan1]
+#   ips          = ["203.0.113.2/30"]
+#   ip_forward   = 1
+#   accept_ra    = 2
+#   disable_ipv6 = 0
+#
+# vlan 與 bridge 多幾個欄位（出廠不預放，寫法如下）：
+#
+#   [default_setting.network.interface.br-lan]      # 鍵就是 systemCore 建出來的裝置名稱
+#   kind  = "bridge"
+#   ports = ["lan1", "lan2"]        # 實體網卡或 vlan；一個介面只能進一個 bridge。
+#                                   # port 只做 L2，自己不可以有 ips，也不可以有 mtu
+#   ips   = ["192.168.10.1/24"]
+#   mtu   = 1500                    # 先套到每個 port，再套到 bridge
+#
+#   [default_setting.network.interface.vlan100]
+#   kind    = "vlan"
+#   parent  = "mgmt"                # 實體網卡或 bridge，不可以是 vlan，也不可以是 bridge 的 port
+#   vlan_id = 100                   # 1–4094，同一個 parent 底下不可重複
+#   ips     = ["192.168.100.1/24"]
+#   mtu     = 1500                  # 不可大於 parent 的 mtu
+#
+# vlan / bridge 的名稱是 1–15 字元的裝置名稱，不可以跟替代名稱相同，也不可以是替代
+# 名稱背後的原本名稱。名稱含 "." 時（如 eth0.100）TOML 的鍵要加引號。parent 是 bridge
+# 的 vlan 不能當 bridge 的 port；vlan 不能疊 vlan、bridge 不能當 port。
+#
+# MTU 的規則：
+#   bridge  核心裡 bridge 與每個 port 的 MTU 是分開的，只改 bridge 的話，比 port 大的
+#           封包會被丟掉而且沒有任何錯誤。所以 mtu 只寫在 bridge，systemCore 先改每個
+#           port 再改 bridge。bridge 不寫 mtu = bridge 與 port 都不碰。
+#   vlan    vlan 與 parent 各寫各的。vlan 不可大於 parent（核心會拒絕）；把 parent 降到
+#           比底下的 vlan 小也會被拒，要先降 vlan。改 vlan 不會動到 parent。
+#
+# daemon 停著時手改 setting 刪掉的 vlan / bridge，重啟後裝置不會被刪（沒有前一份設定
+# 可比），重開機才消失。經 gRPC、匯入或重置刪掉的會立刻刪除。
+[default_setting.network.interface.mgmt]
+ips = ["192.168.1.150/24"]
+
+# route 是唯一用陣列的區塊 —— 它沒有天然的唯一名稱，由 destination、gateway、
+# interface 與 metric 識別。destination 與 gateway 必須是同一個位址家族。interface
+# 是替代名稱，或上面有條目的介面名稱；介面被刪掉時，掛在它上面的 route 一併移除；
+# 介面停用時它的 route 不裝。
+#
+# metric 選填，數字小的優先，範圍 1–4294967295。不寫 = 核心的預設值（IPv4 是 0，
+# IPv6 是 1024）。核心對同一個目的地、同一個 metric 只放一條，所以同一個 destination
+# 寫兩條以上時，每一條都要寫 metric，而且不可重複。主備兩條預設路由的寫法：
+#
+#   [[default_setting.route]]
+#   destination = "0.0.0.0/0"
+#   gateway     = "192.168.1.1"
+#   interface   = "wan1"
+#   metric      = 10                # 主線
+#
+#   [[default_setting.route]]
+#   destination = "0.0.0.0/0"
+#   gateway     = "192.168.2.1"
+#   interface   = "wan2"
+#   metric      = 20                # 備援
+#
+# metric 只決定優先順序，核心不會判斷線路好壞：主線的介面被停用時會改走備援；主線
+# 只是拔線時，[network.kernel] 的 ignore_routes_with_linkdown = 1 才會改走備援；上游
+# 不通時，封包仍然往主線送。只改 metric 時，systemCore 先裝新的再
+# 刪舊的，預設路由不會中斷。
+[[default_setting.route]]
+destination = "0.0.0.0/0"
+gateway     = "192.168.1.1"
+interface   = "mgmt"
+
+# 防火牆功能的總開關。啟用時 INPUT 政策是 DROP，沒有列在下面的埠一律關閉。
+[default_setting.firewall]
+enabled = true
+
+[default_setting.dns]
+nameservers = []
+search      = []
+
+[default_setting.hostname]
+hostname = "systemcore"
+
+[default_setting.timezone]
+timezone = "Asia/Taipei"
+
+# enabled 是結構性欄位（systemCore 用它決定 start/stop）；vars 是 payload，
+# systemCore 不解讀內容，原封不動餵給該服務的樣板。
+# 型別宣告在上面的 [service.<name>.vars.<key>]，不在這裡。
+[default_setting.service.ssh]
+enabled = true
+
+[default_setting.service.snmp]
+enabled = true
+vars    = { community = "change_me_public_community" }
+
+[default_setting.service.ntp]
+enabled = true
+vars    = { server1 = "pool.ntp.org", server2 = "pool.ntp.org" }
+
+# 本機開放埠 [default_setting.firewall.input.<name>]，名稱是上面 [firewall.input.*] 的：
+#
+#   enabled     false = 不產生任何規則（埠關著）。要關一個埠就是把它停用。
+#   sources     誰進得來。空清單（或不寫）= 不限來源，IPv4 與 IPv6 都放行；有寫就只放行
+#               清單上的。v4 與 v6 寫在同一個清單；清單裡沒有的家族，這個埠是關的（下面
+#               只給了 v4 來源，所以這些埠的 IPv6 一律關閉，要開就加 "::/0" 或對應網段）。
+#   interfaces  實際開在哪些介面。空清單（或不寫）= 唯讀檔 interfaces 允許的全部，那邊也
+#               沒寫就是所有介面。有寫就只在這幾張介面上接受連線，必須在唯讀檔允許的
+#               範圍內；名稱要是替代名稱或 [network.interface.*] 有條目的介面。被這裡寫到
+#               的介面不能刪，要先從清單拿掉。
+#   port        範圍型規則（唯讀檔寫 ports 的）必填：選的埠；port_end 選填，寫了就開一小段。
+#               固定型規則不寫。
+#
+# 來源與介面兩個條件都符合才放行，其餘打到這個埠的封包擋掉。icmp 也適用，可以做到
+# 「只有從 LAN ping 得到這台設備」。lo 的連線不受介面清單影響。
+#
+#   [default_setting.firewall.input.ssh]
+#   enabled    = true
+#   sources    = ["0.0.0.0/0"]
+#   interfaces = ["mgmt"]
+#
+#   [default_setting.firewall.input.app]     # 唯讀檔寫 ports = ["8000-8999"] 的那一種
+#   enabled = true
+#   port    = 8080
+#   sources = ["0.0.0.0/0"]
+#
+# 轉送放行、埠轉送、出口位址轉換：規則以名稱為鍵（1–32 字元的英數與 - _，會寫進
+# iptables 規則的註解），出廠不預放。規則裡的位址是 IPv4 就只產生 IPv4 的規則，IPv6
+# 亦同；來源空著就兩種都產生。介面名稱要是替代名稱或 [network.interface.*] 有條目的
+# 介面；介面被刪掉時，引用它的這三種規則一併移除並記 WARN。來源清單的意思同上：
+# 空清單（或不寫）= 不限來源。
+#
+#   # 放行轉送：哪些來源可以從哪張介面進來、往哪張介面出去。只寫「發起連線」的方向，
+#   # 回程的封包、以及已放行的連線所引發的 ICMP 錯誤（目的地不可達、封包太大等）自動
+#   # 放行。沒有任何一條符合的轉送流量一律擋掉。只有放行，沒有拒絕的規則。
+#   [default_setting.firewall.forward.lan-out]
+#   enabled = true
+#   in      = "lan"                     # 進來的介面；不寫 = 不限
+#   out     = "wan1"                    # 出去的介面；不寫 = 不限
+#   sources = ["192.168.10.0/24"]       # 不寫或空清單 = 不限來源
+#   # 選填：destinations = ["10.0.0.0/8"]、protocol = "tcp"、port = 443、port_end = 450
+#   #
+#   # protocol 不寫 = 所有協定都放行，ICMP 也在內（ping 會通）。寫了 tcp、udp 或 sctp 就只
+#   # 放行那個協定，要讓 ping 通得另外加一條 protocol = "icmp" 的規則（icmp 沒有埠，IPv6
+#   # 的規則自動換成 ICMPv6）。port / port_end 是目的埠，只有 tcp、udp、sctp 可以寫。
+#
+#   # 埠轉送：打到這台機器自己的位址某個埠的連線，轉給內部的主機。被轉送的連線自動
+#   # 放行，不用另外寫 forward；經過這台機器的流量不受影響。ICMP 沒有埠，不能轉送。
+#   [default_setting.firewall.dnat.web]
+#   enabled  = true
+#   in       = "wan1"                   # 從哪張介面進來；不寫 = 不限
+#   protocol = "tcp"                    # tcp 或 udp，必填；不支援 sctp
+#   port     = 8080                     # 對外的埠，必填；加 port_end 就是一段範圍
+#   to       = "192.168.10.20"          # 內部主機，必填
+#   to_port  = 80                       # 不寫 = 跟對外的埠相同；有 port_end 時不可寫
+#   sources  = []                       # 誰可以用這條轉送；要跟 to 同一個位址家族
+#   #
+#   # 同一個協定、同一個位址家族（看 to）、同一張介面（或其中一條沒寫 in）上，兩條啟用
+#   # 的埠轉送的埠不可以重疊；同一個對外埠可以一條轉 IPv4、一條轉 IPv6。
+#   # 蓋到某條啟用中的 input 規則的埠時照樣生效（那個埠的連線改轉給內部主機），記 WARN。
+#
+#   # 出口位址轉換：sources 這些內部網段從 out 出去時，來源位址換成這台機器的。
+#   [default_setting.firewall.snat.lan]
+#   enabled = true
+#   out     = "wan1"                    # 必填
+#   sources = ["192.168.10.0/24"]       # 不寫或空清單 = 從 out 出去的都換
+#   # 選填：to = "203.0.113.2"。不寫 = 用 out 介面當下的位址；寫了就固定換成這個位址
+#
+# 這三種規則只決定「准不准過」與「位址怎麼換」。封包要真的被轉送，進來的那張介面還
+# 要開轉送（[network.interface.*] 的 ip_forward = 1）；啟用的 forward / dnat 規則的介面
+# 沒開時，啟動記一行 WARN。setting 裡每個 bridge 的內部流量自動放行（機器上載入
+# br_netfilter 時，例如裝了 docker，bridge 的封包也會經過 FORWARD）。
+# 沒有任何啟用的 dnat / snat 規則時 systemCore 不碰 nat 表。
+[default_setting.firewall.input.icmp]
+enabled = true
+sources = ["0.0.0.0/0"]
+
+[default_setting.firewall.input.ssh]
+enabled = true
+sources = ["0.0.0.0/0"]
+
+[default_setting.firewall.input.snmp]
+enabled = true
+sources = ["0.0.0.0/0"]
+
+[default_setting.firewall.input.https]
+enabled = true
+sources = ["0.0.0.0/0"]

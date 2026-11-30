@@ -1,0 +1,25 @@
+[Unit]
+Description=SystemCore daemon
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/systemcore/running/daemon/systemcore
+ExecStart=/opt/systemcore/running/daemon/systemcore/systemcore \
+    --config /opt/systemcore/running/daemon/systemcore/conf/systemcore.toml \
+    --setting /opt/systemcore/running/config/systemcore-setting.toml
+Restart=on-failure
+RestartSec=10
+User=root
+KillMode=process
+# Parent directory for [server.grpc].unix_socket when it is set to
+# /run/systemcore/<name>.sock. systemd creates it before start and removes it
+# after stop, so a stale socket never survives a restart of the unit.
+RuntimeDirectory=systemcore
+RuntimeDirectoryMode=0755
+StandardOutput=append:/opt/systemcore/running/log/systemcore.log
+StandardError=append:/opt/systemcore/running/log/systemcore.log
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,4 @@
+# The scripts source lib/common.sh: follow it, from the script's directory, so
+# that what they use from it is seen.
+external-sources=true
+source-path=SCRIPTDIR

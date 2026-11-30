@@ -1,0 +1,589 @@
+syntax = "proto3";
+
+package systemcore.api.v1;
+
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "systemcore/pkg/api/v1;systemcorev1";
+
+// SystemCoreAPI 暴露 systemcore daemon 的系統監控與系統控制能力。
+//
+// ── 錯誤回報 ───────────────────────────────────────────────────────────────
+// 錯誤一律以 gRPC status code 回傳，response message 只承載成功時的 payload。
+//
+//   InvalidArgument     值不合法：型別、格式、範圍不符合設定檔的宣告
+//   NotFound            指名的服務 / 規則 / 重置動作未在設定檔宣告，或指名的介面不存在
+//   PermissionDenied    該項目的 control = false，不接受遠端變更
+//   FailedPrecondition  主機狀態不允許，且要先被修正才該重試（例如服務停不下來）
+//   Aborted             另一項變更正在進行中，稍後重試即可
+//   DeadlineExceeded    外部指令（systemctl / iptables）逾時
+//   Internal            套用或持久化失敗：指令回錯、寫檔失敗、daemon 自身權限不足
+//
+// ⚠ PermissionDenied 專指「呼叫端沒有權限」。daemon 自己因為不是 root 而寫不了
+//   /etc 屬於 Internal —— 那不是呼叫端的問題，回 PermissionDenied 會讓對方去
+//   檢查自己的憑證而查錯方向。
+//
+// 失敗時設定不會被改動：daemon 在拷貝上套用變更，任何一步失敗就丟棄拷貝，
+// 記憶體與設定檔都維持前一個狀態。呼叫端拿到錯誤碼與訊息即可，不需要善後。
+// 需要更深入的診斷時，請在設備上查看 daemon 的 log。
+//
+// ── 並行 ───────────────────────────────────────────────────────────────────
+// 所有變更是全域序列化的。已經有變更在進行時，其他變更會立刻收到 Aborted 而
+// 不是排隊等待。
+//
+// ⚠ 因此呼叫端不可以把同一張表單的多個欄位拆成多支 RPC 並行送出 —— 它們會互相
+//   打架，只有第一支成功。請自行串接送出。
+//
+// 唯讀呼叫不受影響：即使有變更正在進行，Get 與監控串流照常回應。
+//
+// ── 命名 ───────────────────────────────────────────────────────────────────
+// 服務與防火牆規則以字串而非 enum 指涉，因為兩者都是設定驅動的 —— 使用者在
+// systemcore.toml 新增一個 [service.<name>] 就該能操作它，不必改 proto、重新
+// 產生 stub、重新編譯每一個 client。
+service SystemCoreAPI {
+  // ---- 綜合 ----
+  // SystemStateGet 一次取回整個可寫設定的目前狀態，省去逐項查詢的往返。
+  rpc SystemStateGet (google.protobuf.Empty) returns (SystemState);
+
+  // ---- 網路 ----
+  // NetworkGet 列出納管的介面，再列出還沒設定過、但依 [network.discover] 會列出的裝置
+  // （managed = false）。
+  rpc NetworkGet (google.protobuf.Empty) returns (NetworkState);
+  // NetworkSet 改動一張介面的位址與 MTU。名稱可以是替代名稱、setting 裡的介面，或
+  // NetworkGet 列出但還沒納管的裝置 —— 設定它就是開始納管。名稱不在 setting 裡也不在
+  // 主機上，或是被替代名稱蓋住的原本名稱，回 NotFound「network.interface.<名稱> not
+  // found」。bridge 的 port 不能有位址與 MTU（InvalidArgument）。
+  // ⚠ 改動管理介面的 IP 會立刻中斷本次連線，不會有第二個回應。
+  rpc NetworkSet (NetworkSetRequest) returns (NetworkState);
+  // NetworkInterfaceSet 建立一個 vlan / bridge，或整筆取代既有的一個（拓樸、ips、mtu
+  // 一起）。改 vlan 的 parent / vlan_id 等於刪掉重建。違反限制或規則回
+  // InvalidArgument；[network.vlan] / [network.bridge] 的 control = false 回
+  // PermissionDenied；parent、port 不在主機上或核心拒絕 MTU 回 FailedPrecondition。
+  rpc NetworkInterfaceSet (NetworkInterfaceSetRequest) returns (NetworkState);
+  // NetworkInterfaceDelete 刪除一個 vlan / bridge；對沒有替代名稱的現成裝置是取消
+  // 納管，清掉 systemCore 給它的位址，之後不再碰它。掛在它上面的 route 一併從設定
+  // 移除。它是某個 vlan 的 parent 或某個 bridge 的 port 時回 FailedPrecondition；
+  // 替代名稱不能刪，回 InvalidArgument。
+  rpc NetworkInterfaceDelete (NetworkInterfaceRef) returns (NetworkState);
+  // NetworkInterfaceDisable 讓一張介面維持停用：先拿掉 systemCore 管的位址，再設成
+  // down，它的 route 不裝。ips / mtu / route 留在設定裡，NetworkInterfaceEnable 之後照原樣
+  // 套用。實體網卡、vlan、bridge、bridge 的 port 都可以停用；對列出但還沒納管的裝置
+  // 停用 = 開始納管並停用。有人手動把停用的介面 up 起來會被設回 down，啟用的介面
+  // 被手動 down 掉會被拉回 up；同一張介面一分鐘內被改回超過 5 次時停止自動改回並記
+  // 錯誤，直到下一次設定變更。替代名稱 control = false 的網卡回 PermissionDenied；
+  // [network.vlan] / [network.bridge] 的 control 不擋。名稱的 NotFound 同 NetworkSet。
+  // ⚠ 停用管理介面會立刻中斷本次連線。
+  rpc NetworkInterfaceDisable (NetworkInterfaceRef) returns (NetworkState);
+  // NetworkInterfaceEnable 取消停用。對本來就啟用的介面什麼都不做；名稱的 NotFound 同
+  // NetworkSet。
+  rpc NetworkInterfaceEnable  (NetworkInterfaceRef) returns (NetworkState);
+  // NetworkInterfaceKernelSet 整組取代一張介面在核心的三個參數：有帶的設成那個值，
+  // 沒帶的回到「不碰」（核心目前的值留著，不會改回去）。值是核心的數字：ip_forward
+  // 0 / 1（從這張介面進來的 IPv4 封包能不能被轉送）、accept_ra 0 / 1 / 2、
+  // disable_ipv6 0 / 1。對列出但還沒納管的裝置設定 = 開始納管，它原有而不在設定裡
+  // 的位址會被清掉；三個都沒帶時對它什麼都不做。值超出範圍、disable_ipv6 = 1 而介面
+  // 有 IPv6 位址或 IPv6 route 回 InvalidArgument；核心拒絕寫入回 FailedPrecondition 並
+  // 退回。替代名稱 control = false 的網卡回 PermissionDenied；[network.vlan] /
+  // [network.bridge] 的 control 不擋。名稱的 NotFound 同 NetworkSet。
+  rpc NetworkInterfaceKernelSet (NetworkInterfaceKernelSetRequest) returns (NetworkState);
+
+  // NetworkStateStream 連上先推一份完整狀態，之後任一介面的 admin_up / carrier /
+  // ips / mtu 有變化、或列出的裝置出現 / 消失就推整份。200ms 內的連續變化合併成
+  // 一次推送。
+  rpc NetworkStateStream (google.protobuf.Empty) returns (stream NetworkState);
+
+  rpc RouteList (google.protobuf.Empty) returns (RouteListResponse);
+  // RouteSet 整批取代路由表。
+  rpc RouteSet  (RouteSetRequest)      returns (RouteListResponse);
+
+  // ---- 防火牆 ----
+  rpc FirewallGet (google.protobuf.Empty) returns (FirewallState);
+  // FirewallSet 切換防火牆功能的總開關。啟用時 INPUT 與 FORWARD 政策為 DROP：沒有
+  // 規則放行的埠一律關閉，沒有 forward / dnat 規則或 bridge 放行的轉送一律擋掉。關閉時
+  // 三種轉送與位址轉換的規則一起拿掉。
+  rpc FirewallSet (FirewallSetRequest) returns (FirewallState);
+  // FirewallRuleSet 改動單一條本機開放埠（input）規則的 enabled、sources、interfaces，
+  // 以及範圍型規則的 port / port_end。protocol 與固定的埠是部署參數，不在此處變更。
+  rpc FirewallRuleSet (FirewallRuleSetRequest) returns (FirewallState);
+  // FirewallForwardSet / FirewallDnatSet / FirewallSnatSet 以名稱建立或整筆取代一條
+  // 規則；Delete 刪除一條，名稱不存在回 NotFound。該種的 control = false（唯讀檔
+  // [firewall.forward] 等）回 PermissionDenied；違反驗證（數量上限、介面與埠的清單、
+  // 位址家族等）回 InvalidArgument；iptables 失敗回 Internal 並退回。[firewall].control
+  // 只管總開關，不擋這些。
+  rpc FirewallForwardSet    (FirewallForward) returns (FirewallState);
+  rpc FirewallForwardDelete (FirewallRuleRef) returns (FirewallState);
+  rpc FirewallDnatSet       (FirewallDnat)    returns (FirewallState);
+  rpc FirewallDnatDelete    (FirewallRuleRef) returns (FirewallState);
+  rpc FirewallSnatSet       (FirewallSnat)    returns (FirewallState);
+  rpc FirewallSnatDelete    (FirewallRuleRef) returns (FirewallState);
+
+  // ---- DNS ----
+  rpc DNSGet (google.protobuf.Empty) returns (DNSState);
+  rpc DNSSet (DNSState)              returns (DNSState);
+
+  // ---- 主機名稱 ----
+  rpc HostnameGet (google.protobuf.Empty) returns (HostnameState);
+  rpc HostnameSet (HostnameState)         returns (HostnameState);
+
+  // ---- 時區 ----
+  rpc TimezoneGet  (google.protobuf.Empty) returns (TimezoneState);
+  rpc TimezoneSet  (TimezoneState)         returns (TimezoneState);
+  // TimezoneList 回傳本機時區資料庫裡的所有時區，與 TimezoneSet 的驗證同源。
+  rpc TimezoneList (google.protobuf.Empty) returns (TimezoneListResponse);
+
+  // ---- 服務 ----
+  rpc ServiceList    (google.protobuf.Empty) returns (ServiceListResponse);
+  rpc ServiceStart   (ServiceRef)            returns (ServiceStatus);
+  rpc ServiceStop    (ServiceRef)            returns (ServiceStatus);
+  // ServiceRestart 不改動設定，只重新啟動 unit。
+  rpc ServiceRestart (ServiceRef)            returns (ServiceStatus);
+
+  // ServiceConfigGet 同時回傳目前的值與它們的型別宣告，讓 client 不必內建
+  // 任何服務知識就能組出設定表單與前端驗證。
+  rpc ServiceConfigGet (ServiceRef)             returns (ServiceConfig);
+  // ServiceConfigSet 寫入該服務的 vars。值先依宣告的型別驗證，通過才會重新
+  // 產生設定檔；產生的內容與磁碟上相同時不會重啟該服務。
+  rpc ServiceConfigSet (ServiceConfigSetRequest) returns (ServiceConfig);
+
+  // ---- 監控 ----
+  rpc MonitorResource       (google.protobuf.Empty) returns (ResourceSnapshot);
+  rpc MonitorResourceStream (google.protobuf.Empty) returns (stream ResourceSnapshot);
+  // ServiceListStream 在每次健康取樣後推送一份完整清單。
+  rpc ServiceListStream     (google.protobuf.Empty) returns (stream ServiceListResponse);
+
+  // ---- 設定備份 ----
+  rpc ConfigExport   (google.protobuf.Empty) returns (ConfigBlob);
+  // ConfigValidate 只做解析與驗證，不寫檔也不套用。匯入前的試跑。
+  rpc ConfigValidate (ConfigBlob)            returns (google.protobuf.Empty);
+  // ConfigImport 整檔取代可寫設定，並重新收斂所有子系統。
+  rpc ConfigImport   (ConfigBlob)            returns (google.protobuf.Empty);
+  // ConfigResetToDefault 把可寫設定還原成 systemcore.toml 的 [default_setting]。
+  rpc ConfigResetToDefault (google.protobuf.Empty) returns (google.protobuf.Empty);
+
+  // ---- 重置 ----
+  rpc ResetList (google.protobuf.Empty) returns (ResetListResponse);
+  // ResetRun 執行一個設定檔宣告的重置動作：停服務 → 清目標 → 重開機或重啟服務。
+  // ⚠ 目標會被遞迴刪除，不可逆。
+  // 服務停不下來時回 FailedPrecondition，且一個檔案都不會被刪。
+  rpc ResetRun  (ResetRef)              returns (google.protobuf.Empty);
+
+  // ---- 電源 ----
+  // 兩者都會先回應，再延遲 [system.power].delay 才真的執行，讓回應能在連線
+  // 中斷前送達。呼叫成功之後連線隨即斷開，不會有第二個回應。
+  rpc SystemReboot   (google.protobuf.Empty) returns (google.protobuf.Empty);
+  rpc SystemPoweroff (google.protobuf.Empty) returns (google.protobuf.Empty);
+
+  // ---- 版本 ----
+  rpc VersionGet (google.protobuf.Empty) returns (VersionInfo);
+}
+
+// ============================================================================
+// 綜合
+// ============================================================================
+
+// SystemState 是整個可寫設定的當下快照。內容與逐項查詢完全相同，只是併成一次
+// 往返 —— 管理介面載入時不必打七支 RPC。
+message SystemState {
+  repeated NetworkInterface interfaces = 1;
+  repeated Route routes = 2;
+  FirewallState firewall = 3;
+  DNSState dns = 4;
+  HostnameState hostname = 5;
+  TimezoneState timezone = 6;
+  repeated ServiceStatus services = 7;
+}
+
+// ============================================================================
+// 網路
+// ============================================================================
+
+message NetworkInterface {
+  // 對外的名稱，也是 setting [network.interface.<name>] 的鍵：替代名稱、沒有替代
+  // 名稱的裝置原本的名稱，或 vlan / bridge 的裝置名稱。
+  string name = 1;
+  // 核心的裝置名稱。有替代名稱的網卡這裡留空 —— 它只以替代名稱對外；其餘等於 name。
+  string device = 2;
+  // 設定值。v4 與 v6 前綴共用同一個清單，家族由值本身決定。
+  repeated string ips = 3;
+  // 核心回報的實際 MTU，不是設定值。設定檔沒寫 mtu 時這裡仍是網卡目前的數字。
+  int32 mtu = 4;
+  // 核心的 operstate（RFC 2863）：up / down / lowerlayerdown / dormant /
+  // testing / unknown；網卡不存在時為 notpresent。分不出「拔線」與「被關掉」，
+  // 也有驅動永遠回 unknown —— 要判斷 link 請看 admin_up 與 carrier。
+  string oper_status = 5;
+  // false 表示這張介面不接受 NetworkSet、也不能當 bridge 的 port，避免從管理介面
+  // 把自己鎖在外面。
+  bool control = 6;
+  // 管理面是否啟用（IFF_UP）。網卡不存在時為 false。
+  bool admin_up = 7;
+  // 實體層是否有 link（IFF_LOWER_UP），即「線有沒有接上」。admin_up 為 false
+  // 時核心通常也回 false。網卡不存在時為 false。
+  bool carrier = 8;
+  // setting 的種類：現成的裝置為空，systemCore 建立的是 vlan / bridge。
+  string kind = 9;
+  // vlan 的 parent 與 vlan id；其他種類為空 / 0。
+  string parent = 10;
+  uint32 vlan_id = 11;
+  // bridge 的 port。
+  repeated string ports = 12;
+  // false 表示這個裝置列出來了但還沒設定過，systemCore 不碰它。
+  bool managed = 13;
+  // 核心看到的種類：physical、loopback，或核心的 link kind（veth、bond、bridge、
+  // vlan …）。裝置不在時為空。
+  string device_kind = 14;
+  // 設定值：false 表示停用（NetworkInterfaceDisable）。實際的狀態看 admin_up。
+  bool enabled = 15;
+  // 核心參數的設定值（NetworkInterfaceKernelSet），不是核心目前的值。沒有值表示
+  // setting 沒寫，systemCore 不碰它。
+  optional uint32 ip_forward   = 16;
+  optional uint32 accept_ra    = 17;
+  optional uint32 disable_ipv6 = 18;
+}
+
+message NetworkState {
+  repeated NetworkInterface interfaces = 1;
+  // 唯讀設定檔的限制，前端據此決定能不能顯示新增 vlan / bridge。
+  NetworkLimits limits = 2;
+}
+
+message NetworkLimits {
+  NetworkKindLimit vlan   = 1;
+  NetworkKindLimit bridge = 2;
+  // [network.discover]：沒有替代名稱的裝置，種類在 kinds 裡、名稱不符合 hide 才會
+  // 列出，也才能設定。hide 的項目是完整名稱，或以 * 結尾的開頭比對。
+  repeated string discover_kinds = 3;
+  repeated string discover_hide  = 4;
+}
+
+message NetworkKindLimit {
+  // setting 最多可以有幾個；0 表示不提供這個功能。
+  uint32 max = 1;
+  // false 時不能經 gRPC 新增、刪除或改拓樸；ips 與 mtu 仍可用 NetworkSet 改。
+  bool control = 2;
+}
+
+message NetworkInterfaceSetRequest {
+  // vlan / bridge 的裝置名稱，1–15 字元，不可與替代名稱相同。
+  string name = 1;
+  // "vlan" 或 "bridge"。
+  string kind = 2;
+  // vlan 用：parent 是實體網卡或 bridge 的名稱，vlan_id 為 1–4094。
+  string parent  = 3;
+  uint32 vlan_id = 4;
+  // bridge 用：port 是實體網卡或 vlan 的名稱，一個介面只能在一個 bridge 裡。
+  repeated string ports = 5;
+  repeated string ips = 6;
+  // 0 表示不設定。bridge 的 MTU 會先套到每個 port 再套到 bridge；bridge 不設 MTU
+  // 時 bridge 與 port 都不碰。vlan 不可大於 parent。
+  int32 mtu = 7;
+}
+
+message NetworkInterfaceRef {
+  string name = 1;
+}
+
+message NetworkInterfaceKernelSetRequest {
+  string name = 1;
+  // 沒帶 = 不碰；帶 0 是寫 0。
+  optional uint32 ip_forward   = 2;
+  optional uint32 accept_ra    = 3;
+  optional uint32 disable_ipv6 = 4;
+}
+
+message NetworkSetRequest {
+  string name = 1;
+  repeated string ips = 2;
+  // 0 表示不變更 MTU。設過之後無法透過 API 回到「不管」，要回網卡預設就明寫
+  // 該值（乙太網卡為 1500）。
+  int32 mtu = 3;
+}
+
+message Route {
+  string destination = 1;  // CIDR
+  string gateway     = 2;  // IP，必須與 destination 同一個位址家族
+  string interface   = 3;  // 替代名稱，或 setting 裡有條目的介面名稱
+  // 數字小的優先。0 = 不寫，用核心的預設（IPv4 是 0，IPv6 是 1024）。同一個
+  // destination 有兩條以上時，每一條都要有 metric 而且不可重複（InvalidArgument）。
+  uint32 metric      = 4;
+}
+
+message RouteListResponse {
+  repeated Route routes = 1;
+}
+
+message RouteSetRequest {
+  repeated Route routes = 1;
+}
+
+// ============================================================================
+// 防火牆
+// ============================================================================
+
+// PortRange 是一段埠，start 到 end（含）；單一個埠兩者相同。
+message PortRange {
+  uint32 start = 1;
+  uint32 end   = 2;
+}
+
+// FirewallRule 是一條本機開放埠（input）規則。
+message FirewallRule {
+  // 規則名稱，設定檔 [firewall.input.<name>] 的鍵。
+  string name = 1;
+  // 部署參數，不可經 API 變更。
+  string protocol = 2;  // tcp / udp / sctp / icmp
+  // 實際開的埠：固定型是唯讀檔的埠；範圍型是 setting 選的埠，還沒選是 0。icmp 為 0。
+  uint32 port     = 3;
+  // false 表示這條規則不接受 FirewallRuleSet。
+  bool control = 4;
+
+  // 執行期狀態。
+  bool enabled = 5;
+  // 允許的來源。空清單 = 不限來源（v4 與 v6 都放行）；有寫就只放行這些，清單裡沒有
+  // 的位址家族這個埠是關的。v4 與 v6 前綴共用同一個清單。
+  repeated string sources = 6;
+  // 實際開在哪些介面（setting）。空 = allowed_interfaces 的全部；兩者都空 = 所有介面。
+  repeated string interfaces = 7;
+  // 唯讀檔允許的介面：名稱，或以 * 結尾的開頭比對。空 = 不限。
+  repeated string allowed_interfaces = 8;
+  // 範圍型規則選了一段埠時的結尾；單一個埠為 0。
+  uint32 port_end = 9;
+  // 範圍型規則可以選的埠（唯讀檔的 ports）；固定型與 icmp 為空。
+  repeated PortRange allowed_ports = 10;
+}
+
+// FirewallForward 放行轉送：從 in 進來、往 out 出去的連線（只寫發起連線的方向，
+// 回程自動放行）。in / out 是介面名稱，空 = 不限；sources / destinations 空 = 不限；
+// protocol 空 = 所有協定（tcp / udp / sctp / icmp）；port / port_end 是目的埠，只有 tcp / udp / sctp。
+message FirewallForward {
+  string name = 1;
+  bool enabled = 2;
+  string in_interface  = 3;
+  string out_interface = 4;
+  repeated string sources      = 5;
+  repeated string destinations = 6;
+  string protocol = 7;
+  uint32 port     = 8;
+  uint32 port_end = 9;
+}
+
+// FirewallDnat 埠轉送：打到這台機器自己的位址、port（到 port_end）的連線轉給 to。
+// 被轉送的連線自動放行，不用另寫 forward。protocol 必填（tcp / udp，不支援 sctp）；in 空 = 不限；
+// to_port 0 = 與對外的埠相同（有 port_end 時不可寫）；sources 空 = 不限來源，有寫要
+// 跟 to 同一個位址家族。
+message FirewallDnat {
+  string name = 1;
+  bool enabled = 2;
+  string in_interface = 3;
+  string protocol = 4;
+  uint32 port     = 5;
+  uint32 port_end = 6;
+  string to       = 7;
+  uint32 to_port  = 8;
+  repeated string sources = 9;
+}
+
+// FirewallSnat 出口位址轉換：sources（空 = 全部）從 out 出去時，來源位址換成 to；
+// to 空 = 用 out 介面當下的位址。
+message FirewallSnat {
+  string name = 1;
+  bool enabled = 2;
+  string out_interface = 3;
+  repeated string sources = 4;
+  string to = 5;
+}
+
+message FirewallRuleRef {
+  string name = 1;
+}
+
+// FirewallRuleLimit 是唯讀檔對一種規則的限制。max 0 = 不開放；control false = 不接受
+// API 變更。interfaces（forward 的 in / out、snat 的 out）與 ports（dnat 的對外埠）空 =
+// 不限制；interfaces 的項目可以以 * 結尾。
+message FirewallRuleLimit {
+  uint32 max = 1;
+  bool control = 2;
+  repeated string interfaces = 3;
+  repeated PortRange ports = 4;
+}
+
+message FirewallState {
+  // 防火牆功能的總開關。
+  bool enabled = 1;
+  // 總開關本身是否接受 API 變更（[firewall].control）。
+  bool control = 2;
+  // 依設定檔的宣告順序排列，也就是規則實際進入鏈的順序。
+  repeated FirewallRule rules = 3;
+  // 依名稱排序。
+  repeated FirewallForward forwards = 4;
+  repeated FirewallDnat dnats = 5;
+  repeated FirewallSnat snats = 6;
+  FirewallRuleLimit forward_limit = 7;
+  FirewallRuleLimit dnat_limit = 8;
+  FirewallRuleLimit snat_limit = 9;
+}
+
+message FirewallSetRequest {
+  bool enabled = 1;
+}
+
+message FirewallRuleSetRequest {
+  string name = 1;
+  bool enabled = 2;
+  // 整份取代。空 = 不限來源。
+  repeated string sources = 3;
+  // 整份取代。空 = 唯讀檔允許的全部。注意：沒帶這個欄位的舊呼叫端等於送空清單，
+  // 會把先前設的介面限制清掉。
+  repeated string interfaces = 4;
+  // 範圍型規則：選的埠（啟用時必填）與選填的結尾，要落在 allowed_ports 裡。固定型
+  // 規則不用帶（0）；帶了等於固定的埠也接受，不同的值回 InvalidArgument。
+  uint32 port = 5;
+  uint32 port_end = 6;
+}
+
+// ============================================================================
+// DNS / 主機名稱 / 時區
+// ============================================================================
+
+message DNSState {
+  repeated string nameservers = 1;
+  repeated string search = 2;
+}
+
+message HostnameState {
+  string hostname = 1;
+}
+
+message TimezoneState {
+  string timezone = 1;  // IANA 名稱，例如 "Asia/Taipei"
+}
+
+message TimezoneListResponse {
+  repeated string timezones = 1;
+}
+
+// ============================================================================
+// 服務
+// ============================================================================
+
+message ServiceRef {
+  // 服務名稱，設定檔 [service.<name>] 的鍵。
+  string name = 1;
+}
+
+message ServiceStatus {
+  string name = 1;
+  // systemd unit 名稱，供診斷用。
+  string unit = 2;
+  // 設定檔要求的狀態。
+  bool enabled = 3;
+  // 主機上的實際狀態。
+  bool active = 4;
+  // false 表示不接受 ServiceStart / ServiceStop / ServiceRestart / ServiceConfigSet。
+  bool control = 5;
+  // 最近一次取樣或套用時的錯誤，正常時為空字串。
+  string last_error = 6;
+  google.protobuf.Timestamp at = 7;
+}
+
+message ServiceListResponse {
+  repeated ServiceStatus services = 1;
+}
+
+// VarSpec 是一個設定項的型別宣告，讓 client 能自動組出輸入欄位與前端驗證。
+message VarSpec {
+  string type = 1;  // string / token / int / bool / port / ip / ipv4 / ipv6 /
+                    // cidr / domain / host / path / duration / enum
+  bool required = 2;
+  // 未設定表示沒有下限 / 上限。數值型別是值的範圍，字串型別是長度。
+  optional double min = 3;
+  optional double max = 4;
+  // type = enum 時的可選值。
+  repeated string values = 5;
+}
+
+message ServiceConfig {
+  string name = 1;
+  // 目前的值。鍵與 specs 相同；值一律以字串傳遞，由 daemon 依 specs 宣告的
+  // 型別解析後存入設定檔 —— 這些值的歸宿是文字設定檔，字串是它們的自然形式。
+  map<string, string> vars = 2;
+  // 每個值的型別宣告，來自唯讀的 systemcore.toml。
+  map<string, VarSpec> specs = 3;
+}
+
+message ServiceConfigSetRequest {
+  string name = 1;
+  // 整批取代該服務的 vars。未列出的項目視為未設定。
+  map<string, string> vars = 2;
+}
+
+// ============================================================================
+// 監控
+// ============================================================================
+
+message CPUUsage {
+  double avg_percent = 1;
+  repeated double core_percents = 2;
+}
+
+message MemoryUsage {
+  uint64 total_bytes = 1;
+  uint64 used_bytes = 2;
+  uint64 available_bytes = 3;
+  double used_percent = 4;
+}
+
+// 一筆 = 一個 [monitor.disk.<alias>]，順序照 systemcore.toml 的宣告順序。
+// 讀不到的那一輪（例如掛載點還沒掛上）仍會回報這一列，數值為零。
+message DiskUsage {
+  // 實際掛載點，給除錯與對照用；前端顯示請用 alias。
+  string mount = 1;
+  uint64 total_bytes = 2;
+  uint64 used_bytes = 3;
+  double used_percent = 4;
+  // systemcore.toml 裡的別名（[monitor.disk.<alias>] 的表格鍵）。掛載點搬家時
+  // 別名不變，前端用它識別與顯示。
+  string alias = 5;
+}
+
+message ResourceSnapshot {
+  CPUUsage cpu = 1;
+  MemoryUsage memory = 2;
+  repeated DiskUsage disks = 3;
+  uint64 uptime_seconds = 4;
+  google.protobuf.Timestamp at = 5;
+}
+
+// ============================================================================
+// 設定備份 / 重置 / 版本
+// ============================================================================
+
+message ConfigBlob {
+  // systemcore-setting.toml 的原始內容。
+  bytes content = 1;
+}
+
+message ResetAction {
+  // 動作名稱，設定檔 [reset.<name>] 的鍵。
+  string name = 1;
+  // 動手前會停掉的 unit。
+  repeated string stop_services = 2;
+  // 會被清除的目標。目錄清空內容並保留目錄本身，檔案連同旁檔一併刪除。
+  repeated string targets = 3;
+  // true 表示清完重開機；false 表示只把原本在跑的 stop_services 重新啟動。
+  bool reboot = 4;
+}
+
+message ResetListResponse {
+  repeated ResetAction actions = 1;
+}
+
+message ResetRef {
+  string name = 1;
+}
+
+message VersionInfo {
+  string version = 1;
+  string commit = 2;
+  string date = 3;
+}
