@@ -50,6 +50,10 @@ type Linker struct {
 	fixedMAC map[int]bool
 	// conf is /proc/sys/net/*/conf, by "all", "default" and device name.
 	conf map[string]map[platform.ConfParam]int
+	// ethtool is the link settings of the devices that have them; unsaid
+	// those whose driver does not report a forced speed and duplex.
+	ethtool map[string]platform.LinkSettings
+	unsaid  map[string]bool
 }
 
 var _ platform.Linker = (*Linker)(nil)
@@ -209,6 +213,78 @@ func (f *Linker) SetStats(name string, st platform.LinkStats) {
 			f.links[i].Stats = st
 		}
 	}
+}
+
+// SetLinkSettingsOf gives the device name link settings, as a NIC's driver
+// would have them; a device without is ErrLinkSettingsUnsupported.
+func (f *Linker) SetLinkSettingsOf(name string, ls platform.LinkSettings) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ethtool == nil {
+		f.ethtool = map[string]platform.LinkSettings{}
+	}
+	f.ethtool[name] = ls
+}
+
+// Unsaid makes the driver of name report no speed and duplex while its link
+// is forced, as many do without a link.
+func (f *Linker) Unsaid(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.unsaid == nil {
+		f.unsaid = map[string]bool{}
+	}
+	f.unsaid[name] = true
+}
+
+func (f *Linker) LinkSettings(name string) (platform.LinkSettings, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.Fail["link settings get"]; err != nil {
+		return platform.LinkSettings{}, err
+	}
+	ls, ok := f.ethtool[name]
+	if !ok {
+		return platform.LinkSettings{}, fmt.Errorf("%s: %w", name, platform.ErrLinkSettingsUnsupported)
+	}
+	if f.unsaid[name] && !ls.Autoneg {
+		ls.Speed, ls.Duplex = 0, ""
+	}
+	return ls, nil
+}
+
+// SetLinkSettings records "link settings <name> autoneg <modes>" or "link
+// settings <name> forced <speed>/<duplex>". It refuses, with EINVAL, what a
+// driver would: a forced speed and duplex among none of the NIC's modes, and
+// autonegotiation that advertises no mode. The link then runs at the
+// fastest mode advertised, or the forced one.
+func (f *Linker) SetLinkSettings(name string, ls platform.LinkSettings) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	line := fmt.Sprintf("%s forced %d/%s", name, ls.Speed, ls.Duplex)
+	if ls.Autoneg {
+		line = fmt.Sprintf("%s autoneg %v", name, ls.Advertising.Modes())
+	}
+	if err := f.record("link settings", line); err != nil {
+		return err
+	}
+	have, ok := f.ethtool[name]
+	if !ok {
+		return fmt.Errorf("%s: %w", name, platform.ErrLinkSettingsUnsupported)
+	}
+	modes := have.Supported.Modes()
+	if ls.Autoneg {
+		adv := ls.Advertising.Modes()
+		if len(adv) == 0 {
+			return fmt.Errorf("%s: link settings: %w", name, unix.EINVAL)
+		}
+		ls.Speed, ls.Duplex = adv[len(adv)-1].Speed, adv[len(adv)-1].Duplex
+	} else if !slices.Contains(modes, platform.LinkMode{Speed: ls.Speed, Duplex: ls.Duplex}) {
+		return fmt.Errorf("%s: link settings: %w", name, unix.EINVAL)
+	}
+	ls.Supported = have.Supported
+	f.ethtool[name] = ls
+	return nil
 }
 
 // SetLink overwrites a link's state and emits the event a kernel would.

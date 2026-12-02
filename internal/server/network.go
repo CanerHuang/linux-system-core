@@ -236,6 +236,50 @@ func (a *API) NetworkInterfaceKernelSet(ctx context.Context, req *api.NetworkInt
 	return a.NetworkGet(ctx, nil)
 }
 
+// NetworkInterfaceLinkSet replaces a NIC's autoneg, speed and duplex as a
+// set; none of them goes back to leaving the link alone. Names and
+// permissions are as for NetworkInterfaceKernelSet; see the proto.
+func (a *API) NetworkInterfaceLinkSet(ctx context.Context, req *api.NetworkInterfaceLinkSetRequest) (*api.NetworkState, error) {
+	name := req.GetName()
+	n, ok := a.p.Network.Resolve(name)
+	if !ok {
+		return nil, noInterface(name)
+	}
+	if !n.Control {
+		return nil, denied("network.interface." + name)
+	}
+	if req.Speed != nil && req.GetSpeed() == 0 {
+		return nil, status.Errorf(codes.InvalidArgument, "network.interface.%s.speed 0 must be a number of Mb/s, above 0", name)
+	}
+	var autoneg *bool
+	if req.Autoneg != nil {
+		on := req.GetAutoneg()
+		autoneg = &on
+	}
+	err := a.mutate(ctx, "NetworkInterfaceLinkSet", func(s *config.Setting) error {
+		if !a.d.Net.Known(s, name) {
+			return noInterface(name)
+		}
+		ifc, exists := s.Network.Interface[name]
+		// Nothing to set on a device nothing manages: taking it under
+		// management for that would only clear its addresses.
+		if !exists && req.Autoneg == nil && req.Speed == nil && req.Duplex == nil {
+			return nil
+		}
+		ifc.Autoneg, ifc.Speed, ifc.Duplex = autoneg, int(req.GetSpeed()), req.GetDuplex()
+		if s.Network.Interface == nil {
+			s.Network.Interface = map[string]config.SettingInterface{}
+		}
+		s.Network.Interface[name] = ifc
+		return nil
+	}, a.applyNetwork)
+	a.publishNetwork()
+	if err != nil {
+		return nil, err
+	}
+	return a.NetworkGet(ctx, nil)
+}
+
 func (a *API) setInterfaceOn(ctx context.Context, rpc, name string, on bool) (*api.NetworkState, error) {
 	n, ok := a.p.Network.Resolve(name)
 	if !ok {
@@ -402,8 +446,12 @@ func sameNetwork(a, b []netctl.InterfaceState) bool {
 			x.Managed == y.Managed && x.Kind == y.Kind && x.DeviceKind == y.DeviceKind &&
 			x.Parent == y.Parent && x.VlanID == y.VlanID && slices.Equal(x.Ports, y.Ports) && x.Enabled == y.Enabled &&
 			slices.Equal(x.IPs, y.IPs) && sameInt(x.IPForward, y.IPForward) && sameInt(x.AcceptRA, y.AcceptRA) &&
-			sameInt(x.DisableIPv6, y.DisableIPv6) && x.MAC == y.MAC
+			sameInt(x.DisableIPv6, y.DisableIPv6) && x.MAC == y.MAC &&
+			sameBool(x.Autoneg, y.Autoneg) && x.Speed == y.Speed && x.Duplex == y.Duplex &&
+			x.LinkSpeed == y.LinkSpeed && x.LinkDuplex == y.LinkDuplex && slices.Equal(x.LinkModes, y.LinkModes)
 	})
 }
 
 func sameInt(a, b *int) bool { return a == nil && b == nil || a != nil && b != nil && *a == *b }
+
+func sameBool(a, b *bool) bool { return a == nil && b == nil || a != nil && b != nil && *a == *b }

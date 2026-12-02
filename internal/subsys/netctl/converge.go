@@ -581,6 +581,17 @@ func (r *run) link(m *member) error {
 	if err := r.ownConf(m); err != nil {
 		return err
 	}
+	// So does a NIC's speed: set after the link is up, it would negotiate
+	// twice. A disabled NIC gets it too. A strict run fails on a refusal; a
+	// lenient one reports it and converges the rest of the interface.
+	if err := r.linkSettings(m, link); err != nil {
+		if !r.lenient {
+			return err
+		}
+		log.Error().Err(err).Str("interface", m.name).Str("device", m.device).
+			Msg("netctl: the link settings could not be set; converging the rest")
+		r.errs = append(r.errs, err)
+	}
 	// A disabled interface keeps none of its addresses. They come off while
 	// the link is still up: setting it down takes the IPv6 ones away by
 	// itself, and they would otherwise be removed from under the converge.
@@ -622,6 +633,61 @@ func (r *run) link(m *member) error {
 		return nil
 	}
 	return r.c.convergeAddrs(m, link, r.addrs[link.Index], h, m.want.IPs)
+}
+
+// linkSettings gives a NIC the autoneg, speed and duplex the setting has,
+// when it has them. The NIC's are read first and only set when they differ:
+// each set makes the link negotiate again, which drops it for a moment.
+//
+// A forced link the driver does not report the speed or duplex of — many do
+// not while there is no link — is set unless this daemon set it so last on
+// this very device; after a start, once.
+func (r *run) linkSettings(m *member, link platform.Link) error {
+	want, ok := m.want.LinkWant()
+	if !ok || m.kind != "" {
+		delete(r.c.linkSet, m.device)
+		return nil
+	}
+	cur, err := r.c.nl.LinkSettings(m.device)
+	if errors.Is(err, platform.ErrLinkNotFound) {
+		return hostErr(ErrNotPresent, "network.interface.%s: %v", m.name, ErrNotPresent)
+	}
+	if errors.Is(err, platform.ErrLinkSettingsUnsupported) {
+		return hostErr(ErrRefused, "network.interface.%s: its driver has no link settings, so it cannot be set to %v", m.name, want)
+	}
+	if err != nil {
+		return opErr(m, "read the link settings", err)
+	}
+	next, changed, err := cur.Adjust(want)
+	if err != nil {
+		return hostErr(ErrRefused, "network.interface.%s: cannot be set to %v: %v", m.name, want, err)
+	}
+	set := linkSet{want: want, index: link.Index}
+	if cur.Unreported(want) && r.c.linkSet[m.device] == set {
+		changed = false
+	}
+	if !changed {
+		r.c.linkSet[m.device] = set
+		return nil
+	}
+	delete(r.c.linkSet, m.device)
+	if err := r.c.nl.SetLinkSettings(m.device, next); err != nil {
+		var errno unix.Errno
+		if errors.As(err, &errno) || errors.Is(err, platform.ErrLinkSettingsUnsupported) {
+			return hostErr(ErrRefused, "network.interface.%s: the driver refused %v: %v", m.name, want, errors.Unwrap(err))
+		}
+		return opErr(m, "set the link settings", err)
+	}
+	r.c.linkSet[m.device] = set
+	log.Info().Str("interface", m.name).Stringer("link", want).Msg("netctl: link settings set")
+	return nil
+}
+
+// linkSet is the link this daemon last had a device on, by its ifindex: a
+// device made again is another.
+type linkSet struct {
+	want  platform.LinkWant
+	index int
 }
 
 // ownConf writes m's own kernel parameters. A refusal fails m in a strict

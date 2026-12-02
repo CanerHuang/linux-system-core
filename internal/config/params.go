@@ -212,6 +212,20 @@ type MonitorParams struct {
 	// Disk maps a display alias to the mount it reports on. Empty means the
 	// box reports no disk usage.
 	Disk map[string]DiskSpec `toml:"disk"`
+	// ExtraInterfaces are devices whose traffic the resource samples report
+	// besides NetworkGet's interfaces, and nothing else is done with: a full
+	// device name, or a prefix ending in "*", as [network.discover] hide.
+	ExtraInterfaces []string `toml:"extra_interfaces"`
+}
+
+// Extra reports a device ExtraInterfaces lists.
+func (m MonitorParams) Extra(name string) bool {
+	for _, e := range m.ExtraInterfaces {
+		if prefix, ok := strings.CutSuffix(e, "*"); ok && strings.HasPrefix(name, prefix) || e == name {
+			return true
+		}
+	}
+	return false
 }
 
 // DiskSpec is one [monitor.disk.<alias>] block. The alias is what the caller

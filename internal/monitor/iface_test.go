@@ -86,3 +86,23 @@ func TestSampleHasInterfaces(t *testing.T) {
 		t.Errorf("second rate %v", r)
 	}
 }
+
+// TestInterfaceUsageCarriesTheDevice: carrier, kind, speed and monitor only
+// come as Counters has them; a device that is not there has none.
+func TestInterfaceUsageCarriesTheDevice(t *testing.T) {
+	cur := []netctl.Counters{
+		{Name: "lan", Present: true, Index: 2, Carrier: true, DeviceKind: "physical", SpeedMbps: 1000},
+		{Name: "ogstun0", Present: true, Index: 9, Carrier: true, DeviceKind: "tun", MonitorOnly: true},
+		{Name: "br0"},
+	}
+	out, _ := interfaceUsage(cur, time.Now(), nil)
+	if u := out[0]; !u.Carrier || u.DeviceKind != "physical" || u.SpeedMbps != 1000 || u.MonitorOnly {
+		t.Errorf("lan %+v", u)
+	}
+	if u := out[1]; !u.MonitorOnly || u.DeviceKind != "tun" {
+		t.Errorf("ogstun0 %+v", u)
+	}
+	if out[2] != (InterfaceUsage{Name: "br0"}) {
+		t.Errorf("br0 %+v", out[2])
+	}
+}

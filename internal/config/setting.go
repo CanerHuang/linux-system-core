@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"github.com/pelletier/go-toml/v2"
+
+	"systemcore/internal/platform"
 )
 
 // Setting is the whole read-write file. Its shape mirrors the [default_setting]
@@ -72,6 +74,13 @@ type SettingInterface struct {
 	// given a random one when the file is loaded or written, and a bridge
 	// keeps it across restarts. No other kind has one here.
 	MAC string `toml:"mac,omitempty"`
+	// Autoneg, Speed (Mb/s) and Duplex set a NIC's link: autoneg = true
+	// alone autonegotiates every mode the NIC has; with speed and duplex it
+	// advertises those alone; autoneg = false forces them. All left out, the
+	// link is not touched. No other kind has them.
+	Autoneg *bool  `toml:"autoneg,omitempty"`
+	Speed   int    `toml:"speed,omitempty"`
+	Duplex  string `toml:"duplex,omitempty"`
 
 	// IPForward, AcceptRA and DisableIPv6 are the kernel's per-device
 	// net.ipv4.conf.<device>.forwarding, net.ipv6.conf.<device>.accept_ra and
@@ -218,6 +227,10 @@ func (s *Setting) Clone() *Setting {
 		// and the file only carries enabled when it is false.
 		v.SetOn(v.On())
 		v.IPForward, v.AcceptRA, v.DisableIPv6 = cloneInt(v.IPForward), cloneInt(v.AcceptRA), cloneInt(v.DisableIPv6)
+		if v.Autoneg != nil {
+			on := *v.Autoneg
+			v.Autoneg = &on
+		}
 		out.Network.Interface[k] = v
 	}
 
@@ -323,4 +336,12 @@ func (s *Setting) Encode() ([]byte, error) {
 		return nil, fmt.Errorf("encode setting: %w", err)
 	}
 	return []byte(b.String()), nil
+}
+
+// LinkWant is the link the entry sets, and false when it sets none.
+func (i SettingInterface) LinkWant() (platform.LinkWant, bool) {
+	if i.Autoneg == nil {
+		return platform.LinkWant{}, false
+	}
+	return platform.LinkWant{Autoneg: *i.Autoneg, Speed: i.Speed, Duplex: i.Duplex}, true
 }

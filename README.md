@@ -44,6 +44,12 @@ apt install systemd iptables tzdata openssh-server snmpd systemd-timesyncd
   - `ipv6_forwarding` 只寫 `all`（IPv6 轉送核心只有整機一個開關）；其餘三項寫到 `all`、`default` 與機器上每一個裝置，包含別的程式的（`docker0`、veth 等），之後新建的裝置從 `default` 繼承。寫入時機是啟動時、每次改設定時，以及介面重新出現時；`ipv6_forwarding = 1` 例外：setting 的防火牆開著、而 IPv6 的過濾不在位時不寫，原值是什麼就維持什麼（已經是 1 的不會關掉），等在位再寫，其餘照上面的時機；寫 0 一律最先寫。防火牆關閉，或 IPv6 不由防火牆管（`ip6tables` 的路徑沒寫或不能用）時照設定寫。不持續監看，別的程式事後改掉的要等下一次寫入。
   - IPv4 轉送看的是封包進來的那張介面，要讓 LAN 與 WAN 互通，兩張的 `ip_forward` 都要開。要開的轉送在防火牆步驟之後才寫，防火牆啟用而 IPv4 的過濾不在位（見「防火牆套用失敗時」）時先不開（記 ERROR），等在位才開；防火牆啟用時 FORWARD 的政策是 DROP，只開轉送不會讓封包通過，還要有放行規則。
   - docker 啟動時會把整機的 IPv4 轉送打開（`net.ipv4.ip_forward = 1` 會把每張介面的 `forwarding` 都設成 1），介面上寫的 `ip_forward = 0` 會被蓋掉，直到下一次收斂（改設定、介面重新出現或 daemon 重啟）。
+- **網卡的速度（autoneg、speed、duplex）**：setting 的實體網卡可以設自動協商、自動協商但只公告一種速率與雙工（1000 Mb/s 的銅線用這種），或強制速率與雙工；gRPC 用 `NetworkInterfaceLinkSet`。寫法與規則見 `conf/systemcore.toml` 的 `[default_setting]` 說明。讀與設都用 ethtool 的 ioctl，不需要 `ethtool` 指令。
+  - 每次收斂先讀網卡目前的設定，已經符合就不動；被別人改掉的，下一次收斂設回去。網卡沒有符合的模式、驅動不支援或拒絕，變更回 FailedPrecondition 並退回。
+  - 強制的速率，很多驅動在沒有 link 時讀不到。這時以 daemon 這次執行中自己最後設的為準：一樣就不動，不一樣、或 daemon 剛啟動還沒設過，就設一次。
+  - `NetworkGet` 帶設定值，以及驅動回報的實際速率、雙工與網卡支援的模式（`link_speed_mbps`、`link_duplex`、`link_modes`）。虛擬機的網卡（virtio）多半讀不到速率，是 0。
+  - ⚠ 改管理介面的速度會讓 link 重新協商，連線會斷一下；強制的速度和對面的交換器不合時 link 起不來，就連不回來，沒有自動退回。
+  - ⚠ 從設定拿掉、`systemcore -release`、移除 systemCore，都不會把網卡改回自動協商，網卡維持最後的設定。
 - **防火牆的轉送與位址轉換**：防火牆啟用時 FORWARD 的政策是 DROP。要讓這台機器轉送流量（當閘道、跑 tunnel），在 setting 加規則：`[firewall.forward.<名稱>]` 放行轉送（只寫發起連線的方向，回程與相關的 ICMP 錯誤自動放行；只有放行，沒有拒絕）、`[firewall.dnat.<名稱>]` 埠轉送（只對打到這台機器自己位址的連線生效，被轉送的連線自動放行）、`[firewall.snat.<名稱>]` 出口位址轉換（不寫 `to` 就用出口介面當下的位址）。三種都可以經 gRPC 新增、修改、刪除；唯讀檔的 `[firewall.forward]` / `[firewall.dnat]` / `[firewall.snat]` 放數量上限、control，以及可以用的介面或對外埠。
   - 規則只決定准不准過、位址怎麼換；封包要被轉送，進來的介面還要 `ip_forward = 1`（見上一條）。
   - systemCore 的鏈（filter 表的 `SYSTEMCORE`、`SYSTEMCORE-FORWARD`，nat 表的 `SYSTEMCORE-DNAT`、`SYSTEMCORE-SNAT`）的跳躍都接在既有規則後面，docker 自己的鏈與規則不動，照樣先生效。docker 會載入 br_netfilter，讓 bridge 內部的封包也經過 FORWARD；systemCore 對 setting 裡每個 bridge 自動放行它的內部流量。
@@ -98,7 +104,8 @@ systemcorectl --json route           # 原始的 API 回應
     - 解法：用 ConfigImport 匯入一份較小的設定，或停掉 daemon 手改 setting 檔。
   - 解析的時間：認得的內容在上限以內都不到 0.5 秒。不認得的 key 或表格很多時，時間和「不認得的數量 × 內容大小」成正比；上限以內最壞的寫法（20,000 個不認得的 key、內容接近 1 MiB）在開發機約 9 秒。一次只解析一份，但一份用的 CPU 不只一個核心：2 vCPU 的實驗機上，這樣一份要 9 秒、用掉 11.6 秒的 CPU，排隊解析的期間 daemon 的 CPU 是 120–141%。
 - **首筆監控**：啟動後約 0.2 秒就有第一筆資源快照，MonitorResource 不必等一整個 `cpu_sample_interval`。
-- **網路介面的流量**：MonitorResource／MonitorResourceStream 的 `interfaces`，一筆是 NetworkGet 列出的一張介面，名稱與順序相同。
+- **網路介面的流量**：MonitorResource／MonitorResourceStream 的 `interfaces`，先是 NetworkGet 列出的介面，名稱與順序相同；接著是唯讀檔 `[monitor] extra_interfaces` 列的、主機上有的裝置（`monitor_only = true`，照裝置名稱排序），例如被 `[network.discover] hide` 擋掉的 tun，它們只回報流量，不在 NetworkGet 裡，也不能經 gRPC 設定。
+  - 每筆另有 `carrier`、`device_kind`，和 NetworkGet 同一個意思；`speed_mbps` 是實體網卡的連線速率（Mb/s），只對有 link 的實體網卡讀（ethtool），tun、bridge、vlan、沒有 link、驅動沒有回報的都是 0。
   - 累計數字是核心的（和 `/proc/net/dev`、`ip -s link` 相同），從開機或裝置建立以來；vlan、bridge 被刪掉重建就從 0 開始。裝置不在時那一列照樣有，數字都是 0。
   - 速率是相鄰兩次取樣之間的平均，每秒，取樣間隔就是 `[monitor] cpu_sample_interval`。介面第一次出現、裝置重建的那一輪，以及累計數字比上次小的那一個，速率是 0。
   - 單位是 bytes 與封包，要顯示 bit/s 就乘 8。沒有連線速率、歷史紀錄與告警：趨勢圖由前端自己累積 stream 的資料。

@@ -38,6 +38,11 @@ type InterfaceState struct {
 	IPForward   *int
 	AcceptRA    *int
 	DisableIPv6 *int
+	// Autoneg, Speed and Duplex are the setting's link settings; nil, 0 and
+	// "" when it leaves the link alone.
+	Autoneg *bool
+	Speed   int
+	Duplex  string
 
 	// Present is false when the device does not exist; the rest of the live
 	// fields are then zero and OperStatus is "notpresent".
@@ -49,10 +54,18 @@ type InterfaceState struct {
 	// MAC is the device's address as the kernel has it, whatever the
 	// setting says.
 	MAC string
+	// LinkSpeed (Mb/s), LinkDuplex and LinkModes are what a physical NIC's
+	// driver reports: the speed and duplex the link runs at, and the modes
+	// it can run at, "1000/full" and so on from the slowest. Zero and empty
+	// for anything else, or when the driver says nothing.
+	LinkSpeed  int
+	LinkDuplex string
+	LinkModes  []string
 
-	// index and stats are the device's, for Counters.
-	index int
-	stats platform.LinkStats
+	// device, index and stats are the device's, for Counters.
+	device string
+	index  int
+	stats  platform.LinkStats
 }
 
 // State reads every managed interface, and then every device that is listed
@@ -65,37 +78,105 @@ func (c *Controller) State(s *config.Setting) []InterfaceState {
 	if err != nil {
 		log.Warn().Err(err).Msg("netctl: cannot list links; reporting every interface as not present")
 	}
-	return c.stateOf(s, links)
+	states := c.stateOf(s, links)
+	for i := range states {
+		c.linkState(&states[i])
+	}
+	return states
+}
+
+// linkState reads a present physical NIC's link settings into st; a driver
+// that has none, or a read that fails, leaves them zero.
+func (c *Controller) linkState(st *InterfaceState) {
+	if !st.Present || st.DeviceKind != "physical" {
+		return
+	}
+	ls, err := c.nl.LinkSettings(st.device)
+	if err != nil {
+		return
+	}
+	st.LinkSpeed, st.LinkDuplex = ls.Speed, ls.Duplex
+	for _, m := range ls.Supported.Modes() {
+		st.LinkModes = append(st.LinkModes, m.String())
+	}
 }
 
 // Counters is one interface's kernel counters, for the resource sample.
 type Counters struct {
-	// Name is the one State reports the interface by.
+	// Name is the one State reports the interface by, or for a device
+	// [monitor] extra_interfaces lists, its device name.
 	Name string
-	// Present is false when the device is not there; Index and Stats are
-	// then zero.
+	// Present is false when the device is not there; the rest is then zero.
 	Present bool
 	// Index is the device's ifindex: a device made again under the same name
 	// has a new one.
 	Index int
 	Stats platform.LinkStats
+	// Carrier and DeviceKind are as State has them.
+	Carrier    bool
+	DeviceKind string
+	// SpeedMbps is the speed a physical NIC's link runs at; 0 for any other
+	// device, one without a link, or a driver that does not say.
+	SpeedMbps int
+	// MonitorOnly marks a device [monitor] extra_interfaces lists: it is
+	// not one of State's interfaces.
+	MonitorOnly bool
 }
 
 // Counters lists, in State's order and by State's names, every interface's
-// counters, from one link dump. A dump that fails is logged at debug level,
-// every interface then not present: the resource sample runs every
-// cpu_sample_interval and must not fill the log.
+// counters, from one link dump, and after them every other device [monitor]
+// extra_interfaces lists, by device name. A dump that fails is logged at
+// debug level, every interface then not present: the resource sample runs
+// every cpu_sample_interval and must not fill the log.
+//
+// The speed is asked of the physical NICs that have a link, and of nothing
+// else: one ioctl each.
 func (c *Controller) Counters(s *config.Setting) []Counters {
 	links, err := c.nl.LinkList()
 	if err != nil {
 		log.Debug().Err(err).Msg("netctl: cannot list links for their counters")
 	}
 	states := c.stateOf(s, links)
-	out := make([]Counters, len(states))
-	for i, st := range states {
-		out[i] = Counters{Name: st.Name, Present: st.Present, Index: st.index, Stats: st.stats}
+	out := make([]Counters, 0, len(states))
+	listed := map[string]bool{}
+	for _, st := range states {
+		out = append(out, c.counters(st.Name, st.Present, st.device, st.index, st.stats, st.Carrier, st.DeviceKind))
+		if st.Present {
+			listed[st.device] = true
+		}
 	}
-	return out
+	if len(c.p.Monitor.ExtraInterfaces) == 0 {
+		return out
+	}
+	var extra []Counters
+	n := c.p.Network
+	for _, l := range links {
+		// The device behind an alternative name is known by that name alone,
+		// here too.
+		if listed[l.Name] || n.Hidden(l.Name) || !c.p.Monitor.Extra(l.Name) {
+			continue
+		}
+		u := c.counters(l.Name, true, l.Name, l.Index, l.Stats, l.Carrier(), l.DeviceKind())
+		u.MonitorOnly = true
+		extra = append(extra, u)
+	}
+	slices.SortFunc(extra, func(a, b Counters) int { return cmpString(a.Name, b.Name) })
+	return append(out, extra...)
+}
+
+func (c *Controller) counters(name string, present bool, device string, index int, stats platform.LinkStats,
+	carrier bool, kind string) Counters {
+	u := Counters{Name: name, Present: present}
+	if !present {
+		return u
+	}
+	u.Index, u.Stats, u.Carrier, u.DeviceKind = index, stats, carrier, kind
+	if carrier && kind == "physical" {
+		if ls, err := c.nl.LinkSettings(device); err == nil {
+			u.SpeedMbps = ls.Speed
+		}
+	}
+	return u
 }
 
 func (c *Controller) stateOf(s *config.Setting, links []platform.Link) []InterfaceState {
@@ -121,6 +202,9 @@ func (c *Controller) stateOf(s *config.Setting, links []platform.Link) []Interfa
 			IPForward:   m.want.IPForward,
 			AcceptRA:    m.want.AcceptRA,
 			DisableIPv6: m.want.DisableIPv6,
+			Autoneg:     m.want.Autoneg,
+			Speed:       m.want.Speed,
+			Duplex:      m.want.Duplex,
 			OperStatus:  "notpresent",
 		}
 		if m.alias {
@@ -154,6 +238,7 @@ func live(st *InterfaceState, l platform.Link) {
 	st.Carrier = l.Carrier()
 	st.OperStatus = l.OperStatus()
 	st.MAC = l.MAC
+	st.device = l.Name
 	st.index = l.Index
 	st.stats = l.Stats
 }

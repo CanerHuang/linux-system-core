@@ -151,7 +151,15 @@ state_dir      = "/var/lib/systemcore"
 #
 # 下限都是 1s。/proc 的計數器在一秒內不會有意義的變化，設成幾毫秒只會讓取樣與
 # systemctl 輪詢空轉；0 更糟，那是把迴圈變成 busy wait。
+#
+# extra_interfaces：除了 NetworkGet 列出的介面，另外只回報流量的裝置（例如被
+# [network.discover] hide 擋掉的 tun）。它們接在 MonitorResource 的 interfaces 後面
+# （monitor_only = true，照裝置名稱排序），不列進 NetworkGet、不能經 gRPC 設定。每一項
+# 是完整的裝置名稱，或以 * 結尾表示這個開頭的都算，寫法同 [network.discover] hide；
+# "*" = 主機上其餘的裝置都回報。只列主機上現在有的；已經在 NetworkGet 裡的不重複，
+# 替代名稱背後的原本名稱也不會因此露出來。不寫或空清單 = 沒有。
 [monitor]
+extra_interfaces       = []
 cpu_sample_interval    = "1s"
 service_check_interval = "20s"
 
@@ -628,6 +636,23 @@ reboot        = true
 #   ip_forward   = 1
 #   accept_ra    = 2
 #   disable_ipv6 = 0
+#
+# 網卡的速度 autoneg、speed、duplex 選填（gRPC 用 NetworkInterfaceLinkSet 改），只能寫在
+# 沒有 kind 的介面（實體網卡與列出的現成裝置，bridge 的 port 也可以）；vlan、bridge 寫了
+# 拒絕。三個都不寫 = systemCore 不碰。合法的寫法只有三種：
+#   autoneg = true                                自動協商，公告網卡支援的全部模式
+#   autoneg = true， speed = 1000，duplex = "full"  自動協商，只公告這個速率與雙工
+#                                                 （1000 Mb/s 的銅線要用這種，不能強制）
+#   autoneg = false，speed = 100， duplex = "full"  強制
+# speed 是 Mb/s，duplex 是 "full" 或 "half"，兩個要一起寫。網卡支不支援在套用時才知道：
+# 沒有符合的模式、或驅動拒絕，就是變更失敗（gRPC 回 FailedPrecondition）並退回；開機時
+# 記 ERROR、收斂狀態失敗，介面的其他設定照做。每次收斂先讀網卡目前的設定，已經符合就不
+# 動（重設會讓 link 重新協商）；不符合才設，在介面 up 之前設，停用的介面也設。讀與設都
+# 用 ethtool 的 ioctl，不需要 ethtool 指令。
+# ⚠ 改管理介面的速度會讓 link 重新協商，連線會斷一下；強制的速度和對面的交換器不合時
+#   link 起不來，就連不回來，和改管理介面的 IP 一樣沒有自動退回。
+# ⚠ 從設定拿掉（回到不碰）、systemcore -release、移除 systemCore，都不會把網卡改回自動
+#   協商，網卡維持最後的設定，要自己改回去。
 #
 # vlan 與 bridge 多幾個欄位（出廠不預放，寫法如下）：
 #

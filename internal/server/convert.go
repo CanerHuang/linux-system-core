@@ -20,25 +20,37 @@ func interfacesToPB(states []netctl.InterfaceState) []*api.NetworkInterface {
 	out := make([]*api.NetworkInterface, len(states))
 	for i, st := range states {
 		out[i] = &api.NetworkInterface{
-			Name:        st.Name,
-			Device:      st.Device,
-			Ips:         slices.Clone(st.IPs),
-			Mtu:         int32(st.MTU),
-			OperStatus:  st.OperStatus,
-			Control:     st.Control,
-			AdminUp:     st.AdminUp,
-			Carrier:     st.Carrier,
-			Kind:        st.Kind,
-			Parent:      st.Parent,
-			VlanId:      uint32(st.VlanID),
-			Ports:       slices.Clone(st.Ports),
-			Managed:     st.Managed,
-			DeviceKind:  st.DeviceKind,
-			Enabled:     st.Enabled,
-			IpForward:   uint32Of(st.IPForward),
-			AcceptRa:    uint32Of(st.AcceptRA),
-			DisableIpv6: uint32Of(st.DisableIPv6),
-			Mac:         st.MAC,
+			Name:          st.Name,
+			Device:        st.Device,
+			Ips:           slices.Clone(st.IPs),
+			Mtu:           int32(st.MTU),
+			OperStatus:    st.OperStatus,
+			Control:       st.Control,
+			AdminUp:       st.AdminUp,
+			Carrier:       st.Carrier,
+			Kind:          st.Kind,
+			Parent:        st.Parent,
+			VlanId:        uint32(st.VlanID),
+			Ports:         slices.Clone(st.Ports),
+			Managed:       st.Managed,
+			DeviceKind:    st.DeviceKind,
+			Enabled:       st.Enabled,
+			IpForward:     uint32Of(st.IPForward),
+			AcceptRa:      uint32Of(st.AcceptRA),
+			DisableIpv6:   uint32Of(st.DisableIPv6),
+			Mac:           st.MAC,
+			Autoneg:       st.Autoneg,
+			LinkSpeedMbps: uint32(st.LinkSpeed),
+			LinkDuplex:    st.LinkDuplex,
+			LinkModes:     slices.Clone(st.LinkModes),
+		}
+		if st.Speed != 0 {
+			speed := uint32(st.Speed)
+			out[i].Speed = &speed
+		}
+		if st.Duplex != "" {
+			duplex := st.Duplex
+			out[i].Duplex = &duplex
 		}
 	}
 	return out
@@ -255,6 +267,10 @@ func resourcesToPB(r monitor.ResourceSnapshot) *api.ResourceSnapshot {
 			TxBytesPerSec:   u.TxBytesPerSec,
 			RxPacketsPerSec: u.RxPacketsPerSec,
 			TxPacketsPerSec: u.TxPacketsPerSec,
+			Carrier:         u.Carrier,
+			DeviceKind:      u.DeviceKind,
+			SpeedMbps:       uint32(u.SpeedMbps),
+			MonitorOnly:     u.MonitorOnly,
 		})
 	}
 	return out

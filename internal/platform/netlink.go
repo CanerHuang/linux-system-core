@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"time"
 
 	"github.com/mdlayher/netlink"
@@ -220,6 +221,13 @@ type Linker interface {
 	// channel. The first event is always a Resync.
 	WatchLinks(ctx context.Context) (<-chan LinkEvent, error)
 
+	// LinkSettings reads a device's speed, duplex, autonegotiation and
+	// modes (ETHTOOL_GLINKSETTINGS); ErrLinkSettingsUnsupported when its
+	// driver has none. SetLinkSettings writes settings LinkSettings read
+	// and Adjust changed.
+	LinkSettings(name string) (LinkSettings, error)
+	SetLinkSettings(name string, ls LinkSettings) error
+
 	// ConfGet and ConfSet read and write the per-device parameters under
 	// /proc/sys/net of the same namespace. A device without the parameter
 	// is fs.ErrNotExist; a value the kernel does not keep is ErrConfNotKept.
@@ -233,6 +241,10 @@ type Linker interface {
 // kernel ABI and have not changed in decades.
 type Netlink struct {
 	c *netlink.Conn
+	// ioctl is a socket of the same namespace for SIOCETHTOOL; nwords is
+	// the size of the kernel's link mode masks once it has said.
+	ioctl  int
+	nwords atomic.Int32
 }
 
 var _ Linker = (*Netlink)(nil)
@@ -244,12 +256,32 @@ func NewNetlink() (*Netlink, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open rtnetlink: %w", err)
 	}
-	return &Netlink{c: c}, nil
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		c.Close()
+		return nil, fmt.Errorf("open a socket for ethtool: %w", err)
+	}
+	return &Netlink{c: c, ioctl: fd}, nil
 }
 
-// Close releases the request socket. Watches have their own sockets and end
+// Close releases the request sockets. Watches have their own sockets and end
 // with their contexts.
-func (n *Netlink) Close() error { return n.c.Close() }
+func (n *Netlink) Close() error {
+	unix.Close(n.ioctl)
+	return n.c.Close()
+}
+
+func (n *Netlink) LinkSettings(name string) (LinkSettings, error) {
+	ls, nwords, err := linkSettings(n.ioctl, name, int(n.nwords.Load()))
+	if nwords > 0 {
+		n.nwords.Store(int32(nwords))
+	}
+	return ls, err
+}
+
+func (n *Netlink) SetLinkSettings(name string, ls LinkSettings) error {
+	return setLinkSettings(n.ioctl, name, ls)
+}
 
 const (
 	ifinfomsgLen = 16

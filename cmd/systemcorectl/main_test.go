@@ -60,19 +60,22 @@ func (f *fakeAPI) MonitorResource(context.Context, *emptypb.Empty) (*api.Resourc
 		Disks:         []*api.DiskUsage{{Alias: "system", Mount: "/", TotalBytes: 10 << 30, UsedBytes: 5 << 30, UsedPercent: 50}},
 		Interfaces: []*api.InterfaceUsage{
 			{Name: "mgmt", RxBytes: 3 << 30, TxBytes: 2 << 20, RxPackets: 9, TxPackets: 8, RxErrors: 1, TxErrors: 2,
-				RxDropped: 3, TxDropped: 4, RxBytesPerSec: 1.5 * (1 << 20), TxBytesPerSec: 512, RxPacketsPerSec: 830.4, TxPacketsPerSec: 2},
+				RxDropped: 3, TxDropped: 4, RxBytesPerSec: 1.5 * (1 << 20), TxBytesPerSec: 512, RxPacketsPerSec: 830.4, TxPacketsPerSec: 2,
+				Carrier: true, DeviceKind: "physical", SpeedMbps: 1000},
 			{Name: "br0"},
+			{Name: "ogstun0", Carrier: true, DeviceKind: "tun", MonitorOnly: true},
 		},
 	}, nil
 }
 
 func (f *fakeAPI) NetworkGet(context.Context, *emptypb.Empty) (*api.NetworkState, error) {
-	zero, two := uint32(0), uint32(2)
+	zero, two, gig, full, yes := uint32(0), uint32(2), uint32(1000), "full", true
 	return &api.NetworkState{
 		Interfaces: []*api.NetworkInterface{
 			{Name: "mgmt", Ips: []string{"10.0.1.41/24"}, Mtu: 1500, OperStatus: "up", Control: true,
 				AdminUp: true, Carrier: true, Managed: true, DeviceKind: "physical", Enabled: true,
-				IpForward: &zero, AcceptRa: &two, Mac: "08:35:71:34:c7:d5"},
+				IpForward: &zero, AcceptRa: &two, Mac: "08:35:71:34:c7:d5",
+				Autoneg: &yes, Speed: &gig, Duplex: &full, LinkSpeedMbps: 1000, LinkDuplex: "full", LinkModes: []string{"100/full", "1000/full"}},
 			{Name: "v100", Device: "v100", Kind: "vlan", Parent: "mgmt", VlanId: 100, Mtu: 1500, OperStatus: "up",
 				Control: true, AdminUp: true, Carrier: true, Managed: true, DeviceKind: "vlan", Enabled: true},
 			{Name: "eth2", Device: "eth2", Mtu: 1500, OperStatus: "down", Control: true, DeviceKind: "physical", Enabled: true},
@@ -195,7 +198,8 @@ func TestNetworkTables(t *testing.T) {
 	wide := runCtl(t, "", false, "--unix", sock, "network", "-o", "wide")
 	if !strings.Contains(wide.stdout, "DEVICE KIND") || !strings.Contains(wide.stdout, "PORTS") ||
 		!strings.Contains(wide.stdout, "DISABLE IPV6") || !strings.Contains(wide.stdout, " MAC ") ||
-		!strings.Contains(wide.stdout, "1500  08:35:71:34:c7:d5  10.0.1.41/24") {
+		!strings.Contains(wide.stdout, "1500  08:35:71:34:c7:d5  10.0.1.41/24") ||
+		!strings.Contains(wide.stdout, "LINK SETTING") || !strings.Contains(wide.stdout, "auto 1000/full  1000/full  100/full, 1000/full") {
 		t.Errorf("network -o wide:\n%s", wide.stdout)
 	}
 	if r := runCtl(t, "", false, "--unix", sock, "network", "-o", "tall"); r.code != 2 {
@@ -220,7 +224,8 @@ func TestMonitorTable(t *testing.T) {
 		t.Errorf("the interfaces are not after the disks:\n%s", r.stdout)
 	}
 	for _, want := range []string{"RX RATE", "TX RATE", "RX TOTAL", "TX TOTAL", "ERRORS RX/TX", "DROPPED RX/TX",
-		"1.5 MiB/s 830 p/s", "512 B/s 2 p/s", "3.0 GiB", "2.0 MiB", "1/2", "3/4", "0 B/s 0 p/s"} {
+		"1.5 MiB/s 830 p/s", "512 B/s 2 p/s", "3.0 GiB", "2.0 MiB", "1/2", "3/4", "0 B/s 0 p/s",
+		"KIND", "SPEED", "1000 Mb/s", "physical  up", "ogstun0 (traffic only)  tun"} {
 		if !strings.Contains(r.stdout, want) {
 			t.Errorf("monitor lacks %q:\n%s", want, r.stdout)
 		}

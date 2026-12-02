@@ -382,6 +382,7 @@ func (p *Params) validatePaths() error {
 
 func (p *Params) validateMonitor() error {
 	var ps problems
+	ps.add(checkDevicePatterns("monitor.extra_interfaces", p.Monitor.ExtraInterfaces))
 	for _, f := range []struct {
 		name string
 		d    Duration
@@ -582,27 +583,35 @@ func (d DiscoverParams) validate() error {
 			ps.addf("network.discover.kinds[%d] %q is the same as [%d]", i, kind, j)
 		}
 	}
-	for i, h := range d.Hide {
-		where := fmt.Sprintf("network.discover.hide[%d]", i)
+	// "*" alone in hide is the one way to list nothing but the NICs with
+	// alternative names.
+	ps.add(checkDevicePatterns("network.discover.hide", d.Hide))
+	return ps.err()
+}
+
+// checkDevicePatterns checks a list of device names and prefixes ending in
+// "*", each once; "*" alone is every device.
+func checkDevicePatterns(where string, list []string) error {
+	var ps problems
+	for i, h := range list {
+		at := fmt.Sprintf("%s[%d]", where, i)
 		if ps.add(func() error {
 			stem, prefix := strings.CutSuffix(h, "*")
 			if strings.Contains(stem, "*") {
-				return fmt.Errorf("%s %q: \"*\" may only end a name", where, h)
+				return fmt.Errorf("%s %q: \"*\" may only end a name", at, h)
 			}
-			// "*" alone is the one way to list nothing but the NICs with
-			// alternative names.
 			switch {
 			case prefix && stem == "":
 				return nil
 			case prefix:
-				return checkDeviceChars(where, stem)
+				return checkDeviceChars(at, stem)
 			}
-			return checkDeviceName(where, stem)
+			return checkDeviceName(at, stem)
 		}()) {
 			continue
 		}
-		if j := slices.Index(d.Hide[:i], h); j >= 0 {
-			ps.addf("%s %q is the same as [%d]", where, h, j)
+		if j := slices.Index(list[:i], h); j >= 0 {
+			ps.addf("%s %q is the same as [%d]", at, h, j)
 		}
 	}
 	return ps.err()
@@ -1197,6 +1206,9 @@ func (s *Setting) checkInterface(p *Params, name string, portOf map[string]strin
 		if ifc.MAC != "" {
 			return fmt.Errorf("%s.mac: only a %s has a mac here; a device of its own keeps its own address", where, KindBridge)
 		}
+		if err := checkLink(where, ifc); err != nil {
+			return err
+		}
 	case KindVlan:
 		if err := s.validateVlan(p, name, portOf, vlanIDs); err != nil {
 			return err
@@ -1211,6 +1223,10 @@ func (s *Setting) checkInterface(p *Params, name string, portOf map[string]strin
 	default:
 		return fmt.Errorf("%s.kind %q must be %q or %q, or left out for a physical interface",
 			where, ifc.Kind, KindVlan, KindBridge)
+	}
+
+	if ifc.Kind != "" && (ifc.Autoneg != nil || ifc.Speed != 0 || ifc.Duplex != "") {
+		return fmt.Errorf("%s: autoneg, speed and duplex are a NIC's; a %s has none", where, ifc.Kind)
 	}
 
 	prefixes := make([]netip.Prefix, len(ifc.IPs))
@@ -1707,4 +1723,25 @@ func sortedKeys[T any](m map[string]T) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// checkLink checks a NIC's autoneg, speed and duplex: none of them, autoneg
+// alone, or speed and duplex with autoneg either way.
+func checkLink(where string, ifc SettingInterface) error {
+	if ifc.Speed < 0 {
+		return fmt.Errorf("%s.speed %d must be a number of Mb/s, above 0", where, ifc.Speed)
+	}
+	if ifc.Duplex != "" && ifc.Duplex != platform.DuplexFull && ifc.Duplex != platform.DuplexHalf {
+		return fmt.Errorf("%s.duplex %q must be %q or %q", where, ifc.Duplex, platform.DuplexFull, platform.DuplexHalf)
+	}
+	speed, duplex := ifc.Speed != 0, ifc.Duplex != ""
+	switch {
+	case speed != duplex:
+		return fmt.Errorf("%s: speed and duplex go together", where)
+	case ifc.Autoneg == nil && speed:
+		return fmt.Errorf("%s: speed and duplex need autoneg, true to advertise only them or false to force them", where)
+	case ifc.Autoneg != nil && !*ifc.Autoneg && !speed:
+		return fmt.Errorf("%s: autoneg = false needs the speed and duplex to force", where)
+	}
+	return nil
 }

@@ -127,11 +127,12 @@ func printInterfacesWide(w io.Writer, ifcs []*api.NetworkInterface) {
 			yesNo(ifc.GetManaged()), yesNo(ifc.GetEnabled()), yesNo(ifc.GetControl()),
 			yesNo(ifc.GetAdminUp()), yesNo(ifc.GetCarrier()), ifc.GetOperStatus(), mtuOf(ifc), ifc.GetMac(),
 			list(ifc.GetIps()), ifc.GetParent(), vlan, list(ifc.GetPorts()),
-			confOf(ifc.IpForward), confOf(ifc.AcceptRa), confOf(ifc.DisableIpv6)}
+			confOf(ifc.IpForward), confOf(ifc.AcceptRa), confOf(ifc.DisableIpv6),
+			linkSetting(ifc), linkNow(ifc), list(ifc.GetLinkModes())}
 	}
 	table(w, []string{"NAME", "DEVICE", "KIND", "DEVICE KIND", "MANAGED", "ENABLED", "CONTROL",
 		"ADMIN UP", "CARRIER", "OPER", "MTU", "MAC", "ADDRESSES", "PARENT", "VLAN", "PORTS",
-		"IP FORWARD", "ACCEPT RA", "DISABLE IPV6"}, rows)
+		"IP FORWARD", "ACCEPT RA", "DISABLE IPV6", "LINK SETTING", "LINK", "LINK MODES"}, rows)
 }
 
 func printLimits(w io.Writer, l *api.NetworkLimits) {
@@ -413,12 +414,61 @@ func printInterfaceUsage(w io.Writer, ifcs []*api.InterfaceUsage) {
 	}
 	rows := make([][]string, len(ifcs))
 	for i, u := range ifcs {
-		rows[i] = []string{u.GetName(), perSec(u.GetRxBytesPerSec(), u.GetRxPacketsPerSec()),
+		name := u.GetName()
+		if u.GetMonitorOnly() {
+			name += " (traffic only)"
+		}
+		speed := ""
+		if u.GetSpeedMbps() != 0 {
+			speed = fmt.Sprintf("%d Mb/s", u.GetSpeedMbps())
+		}
+		rows[i] = []string{name, u.GetDeviceKind(), linkUp(u.GetCarrier(), u.GetDeviceKind()), speed,
+			perSec(u.GetRxBytesPerSec(), u.GetRxPacketsPerSec()),
 			perSec(u.GetTxBytesPerSec(), u.GetTxPacketsPerSec()), size(u.GetRxBytes()), size(u.GetTxBytes()),
 			fmt.Sprintf("%d/%d", u.GetRxErrors(), u.GetTxErrors()), fmt.Sprintf("%d/%d", u.GetRxDropped(), u.GetTxDropped())}
 	}
 	fmt.Fprintln(w)
-	table(w, []string{"INTERFACE", "RX RATE", "TX RATE", "RX TOTAL", "TX TOTAL", "ERRORS RX/TX", "DROPPED RX/TX"}, rows)
+	table(w, []string{"INTERFACE", "KIND", "LINK", "SPEED", "RX RATE", "TX RATE", "RX TOTAL", "TX TOTAL",
+		"ERRORS RX/TX", "DROPPED RX/TX"}, rows)
+}
+
+// linkUp is the carrier of a device that is there, and nothing for one that
+// is not.
+func linkUp(carrier bool, kind string) string {
+	if kind == "" {
+		return ""
+	}
+	if carrier {
+		return "up"
+	}
+	return "down"
+}
+
+// linkSetting is a NIC's speed setting: "auto", "auto 1000/full",
+// "100/full forced", or nothing when it is left alone.
+func linkSetting(ifc *api.NetworkInterface) string {
+	if ifc.Autoneg == nil {
+		return ""
+	}
+	mode := ""
+	if ifc.Speed != nil {
+		mode = fmt.Sprintf("%d/%s", ifc.GetSpeed(), ifc.GetDuplex())
+	}
+	switch {
+	case ifc.GetAutoneg() && mode == "":
+		return "auto"
+	case ifc.GetAutoneg():
+		return "auto " + mode
+	}
+	return mode + " forced"
+}
+
+// linkNow is the speed and duplex a NIC's link runs at.
+func linkNow(ifc *api.NetworkInterface) string {
+	if ifc.GetLinkSpeedMbps() == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d/%s", ifc.GetLinkSpeedMbps(), ifc.GetLinkDuplex())
 }
 
 // perSec is a byte rate and a packet rate, as in "1.2 MiB/s 830 p/s".

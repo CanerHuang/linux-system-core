@@ -28,6 +28,7 @@ const (
 	SystemCoreAPI_NetworkInterfaceDisable_FullMethodName   = "/systemcore.api.v1.SystemCoreAPI/NetworkInterfaceDisable"
 	SystemCoreAPI_NetworkInterfaceEnable_FullMethodName    = "/systemcore.api.v1.SystemCoreAPI/NetworkInterfaceEnable"
 	SystemCoreAPI_NetworkInterfaceKernelSet_FullMethodName = "/systemcore.api.v1.SystemCoreAPI/NetworkInterfaceKernelSet"
+	SystemCoreAPI_NetworkInterfaceLinkSet_FullMethodName   = "/systemcore.api.v1.SystemCoreAPI/NetworkInterfaceLinkSet"
 	SystemCoreAPI_NetworkStateStream_FullMethodName        = "/systemcore.api.v1.SystemCoreAPI/NetworkStateStream"
 	SystemCoreAPI_RouteList_FullMethodName                 = "/systemcore.api.v1.SystemCoreAPI/RouteList"
 	SystemCoreAPI_RouteSet_FullMethodName                  = "/systemcore.api.v1.SystemCoreAPI/RouteSet"
@@ -152,9 +153,20 @@ type SystemCoreAPIClient interface {
 	// 退回。替代名稱 control = false 的網卡回 PermissionDenied；[network.vlan] /
 	// [network.bridge] 的 control 不擋。名稱的 NotFound 同 NetworkSet。
 	NetworkInterfaceKernelSet(ctx context.Context, in *NetworkInterfaceKernelSetRequest, opts ...grpc.CallOption) (*NetworkState, error)
+	// NetworkInterfaceLinkSet 整組取代一張實體網卡的速度設定（autoneg、speed、duplex）。
+	// 合法的只有四種：三個都不帶 = 回到「不碰」（網卡維持最後的狀態，不會改回自動協商）；
+	// 只帶 autoneg = true = 自動協商、公告網卡支援的全部模式；autoneg = true 加 speed、
+	// duplex = 自動協商但只公告這個速率與雙工（1000 Mb/s 的銅線要用這種）；
+	// autoneg = false 加 speed、duplex = 強制。其他組合、vlan、bridge 回
+	// InvalidArgument；網卡沒有符合的模式、驅動不支援或拒絕回 FailedPrecondition 並退回。
+	// 名稱規則、control = false 的 PermissionDenied、對列出但還沒納管的裝置設定就開始
+	// 納管，都同 NetworkInterfaceKernelSet。每次收斂先讀網卡目前的設定，已經符合就不動。
+	// ⚠ 改管理介面的速度會讓 link 重新協商，連線會斷一下；強制的速度和對面不合時 link
+	// 起不來，就連不回來，沒有自動退回。
+	NetworkInterfaceLinkSet(ctx context.Context, in *NetworkInterfaceLinkSetRequest, opts ...grpc.CallOption) (*NetworkState, error)
 	// NetworkStateStream 連上先推一份完整狀態，之後任一介面的 admin_up / carrier /
-	// ips / mtu 有變化、或列出的裝置出現 / 消失就推整份。200ms 內的連續變化合併成
-	// 一次推送。
+	// ips / mtu / mac / 速度設定與實際的速率、雙工有變化、或列出的裝置出現 / 消失就推
+	// 整份。200ms 內的連續變化合併成一次推送。
 	NetworkStateStream(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (grpc.ServerStreamingClient[NetworkState], error)
 	RouteList(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*RouteListResponse, error)
 	// RouteSet 整批取代路由表。
@@ -318,6 +330,16 @@ func (c *systemCoreAPIClient) NetworkInterfaceKernelSet(ctx context.Context, in 
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(NetworkState)
 	err := c.cc.Invoke(ctx, SystemCoreAPI_NetworkInterfaceKernelSet_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *systemCoreAPIClient) NetworkInterfaceLinkSet(ctx context.Context, in *NetworkInterfaceLinkSetRequest, opts ...grpc.CallOption) (*NetworkState, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(NetworkState)
+	err := c.cc.Invoke(ctx, SystemCoreAPI_NetworkInterfaceLinkSet_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -806,9 +828,20 @@ type SystemCoreAPIServer interface {
 	// 退回。替代名稱 control = false 的網卡回 PermissionDenied；[network.vlan] /
 	// [network.bridge] 的 control 不擋。名稱的 NotFound 同 NetworkSet。
 	NetworkInterfaceKernelSet(context.Context, *NetworkInterfaceKernelSetRequest) (*NetworkState, error)
+	// NetworkInterfaceLinkSet 整組取代一張實體網卡的速度設定（autoneg、speed、duplex）。
+	// 合法的只有四種：三個都不帶 = 回到「不碰」（網卡維持最後的狀態，不會改回自動協商）；
+	// 只帶 autoneg = true = 自動協商、公告網卡支援的全部模式；autoneg = true 加 speed、
+	// duplex = 自動協商但只公告這個速率與雙工（1000 Mb/s 的銅線要用這種）；
+	// autoneg = false 加 speed、duplex = 強制。其他組合、vlan、bridge 回
+	// InvalidArgument；網卡沒有符合的模式、驅動不支援或拒絕回 FailedPrecondition 並退回。
+	// 名稱規則、control = false 的 PermissionDenied、對列出但還沒納管的裝置設定就開始
+	// 納管，都同 NetworkInterfaceKernelSet。每次收斂先讀網卡目前的設定，已經符合就不動。
+	// ⚠ 改管理介面的速度會讓 link 重新協商，連線會斷一下；強制的速度和對面不合時 link
+	// 起不來，就連不回來，沒有自動退回。
+	NetworkInterfaceLinkSet(context.Context, *NetworkInterfaceLinkSetRequest) (*NetworkState, error)
 	// NetworkStateStream 連上先推一份完整狀態，之後任一介面的 admin_up / carrier /
-	// ips / mtu 有變化、或列出的裝置出現 / 消失就推整份。200ms 內的連續變化合併成
-	// 一次推送。
+	// ips / mtu / mac / 速度設定與實際的速率、雙工有變化、或列出的裝置出現 / 消失就推
+	// 整份。200ms 內的連續變化合併成一次推送。
 	NetworkStateStream(*emptypb.Empty, grpc.ServerStreamingServer[NetworkState]) error
 	RouteList(context.Context, *emptypb.Empty) (*RouteListResponse, error)
 	// RouteSet 整批取代路由表。
@@ -921,6 +954,9 @@ func (UnimplementedSystemCoreAPIServer) NetworkInterfaceEnable(context.Context, 
 }
 func (UnimplementedSystemCoreAPIServer) NetworkInterfaceKernelSet(context.Context, *NetworkInterfaceKernelSetRequest) (*NetworkState, error) {
 	return nil, status.Error(codes.Unimplemented, "method NetworkInterfaceKernelSet not implemented")
+}
+func (UnimplementedSystemCoreAPIServer) NetworkInterfaceLinkSet(context.Context, *NetworkInterfaceLinkSetRequest) (*NetworkState, error) {
+	return nil, status.Error(codes.Unimplemented, "method NetworkInterfaceLinkSet not implemented")
 }
 func (UnimplementedSystemCoreAPIServer) NetworkStateStream(*emptypb.Empty, grpc.ServerStreamingServer[NetworkState]) error {
 	return status.Error(codes.Unimplemented, "method NetworkStateStream not implemented")
@@ -1194,6 +1230,24 @@ func _SystemCoreAPI_NetworkInterfaceKernelSet_Handler(srv interface{}, ctx conte
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(SystemCoreAPIServer).NetworkInterfaceKernelSet(ctx, req.(*NetworkInterfaceKernelSetRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _SystemCoreAPI_NetworkInterfaceLinkSet_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(NetworkInterfaceLinkSetRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SystemCoreAPIServer).NetworkInterfaceLinkSet(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SystemCoreAPI_NetworkInterfaceLinkSet_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SystemCoreAPIServer).NetworkInterfaceLinkSet(ctx, req.(*NetworkInterfaceLinkSetRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -1881,6 +1935,10 @@ var SystemCoreAPI_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "NetworkInterfaceKernelSet",
 			Handler:    _SystemCoreAPI_NetworkInterfaceKernelSet_Handler,
+		},
+		{
+			MethodName: "NetworkInterfaceLinkSet",
+			Handler:    _SystemCoreAPI_NetworkInterfaceLinkSet_Handler,
 		},
 		{
 			MethodName: "RouteList",

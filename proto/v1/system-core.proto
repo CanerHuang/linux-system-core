@@ -87,10 +87,21 @@ service SystemCoreAPI {
   // 退回。替代名稱 control = false 的網卡回 PermissionDenied；[network.vlan] /
   // [network.bridge] 的 control 不擋。名稱的 NotFound 同 NetworkSet。
   rpc NetworkInterfaceKernelSet (NetworkInterfaceKernelSetRequest) returns (NetworkState);
+  // NetworkInterfaceLinkSet 整組取代一張實體網卡的速度設定（autoneg、speed、duplex）。
+  // 合法的只有四種：三個都不帶 = 回到「不碰」（網卡維持最後的狀態，不會改回自動協商）；
+  // 只帶 autoneg = true = 自動協商、公告網卡支援的全部模式；autoneg = true 加 speed、
+  // duplex = 自動協商但只公告這個速率與雙工（1000 Mb/s 的銅線要用這種）；
+  // autoneg = false 加 speed、duplex = 強制。其他組合、vlan、bridge 回
+  // InvalidArgument；網卡沒有符合的模式、驅動不支援或拒絕回 FailedPrecondition 並退回。
+  // 名稱規則、control = false 的 PermissionDenied、對列出但還沒納管的裝置設定就開始
+  // 納管，都同 NetworkInterfaceKernelSet。每次收斂先讀網卡目前的設定，已經符合就不動。
+  // ⚠ 改管理介面的速度會讓 link 重新協商，連線會斷一下；強制的速度和對面不合時 link
+  // 起不來，就連不回來，沒有自動退回。
+  rpc NetworkInterfaceLinkSet (NetworkInterfaceLinkSetRequest) returns (NetworkState);
 
   // NetworkStateStream 連上先推一份完整狀態，之後任一介面的 admin_up / carrier /
-  // ips / mtu 有變化、或列出的裝置出現 / 消失就推整份。200ms 內的連續變化合併成
-  // 一次推送。
+  // ips / mtu / mac / 速度設定與實際的速率、雙工有變化、或列出的裝置出現 / 消失就推
+  // 整份。200ms 內的連續變化合併成一次推送。
   rpc NetworkStateStream (google.protobuf.Empty) returns (stream NetworkState);
 
   rpc RouteList (google.protobuf.Empty) returns (RouteListResponse);
@@ -249,6 +260,17 @@ message NetworkInterface {
   // link-layer 位址（如 tun）時為空。bridge 的設定值在收斂成功時與這裡相同，
   // 設定值本身看 ConfigExport。
   string mac = 19;
+  // 速度設定（NetworkInterfaceLinkSet）的設定值；沒有值 = setting 沒寫，systemCore
+  // 不碰這張網卡的速度。
+  optional bool   autoneg = 20;
+  optional uint32 speed   = 21;  // Mb/s
+  optional string duplex  = 22;  // "full" / "half"
+  // 實體網卡的驅動回報的實際值（ethtool）：連線的速率（Mb/s）與雙工，沒有 link 或讀不
+  // 到時是 0 與空；支援的速率與雙工，如 "100/half"、"1000/full"，由小到大，不是實體
+  // 網卡或讀不到時為空。
+  uint32 link_speed_mbps  = 23;
+  string link_duplex      = 24;
+  repeated string link_modes = 25;
 }
 
 message NetworkState {
@@ -304,6 +326,13 @@ message NetworkInterfaceKernelSetRequest {
   optional uint32 ip_forward   = 2;
   optional uint32 accept_ra    = 3;
   optional uint32 disable_ipv6 = 4;
+}
+
+message NetworkInterfaceLinkSetRequest {
+  string name = 1;
+  optional bool   autoneg = 2;
+  optional uint32 speed   = 3;  // Mb/s
+  optional string duplex  = 4;  // "full" / "half"
 }
 
 message NetworkSetRequest {
@@ -609,6 +638,17 @@ message InterfaceUsage {
   double tx_bytes_per_sec   = 11;
   double rx_packets_per_sec = 12;
   double tx_packets_per_sec = 13;
+  // 同 NetworkInterface.carrier：實體層有沒有 link。裝置不在時為 false。
+  bool   carrier      = 14;
+  // 同 NetworkInterface.device_kind：physical、loopback，或核心的 link kind（tun、
+  // vlan、bridge …）。裝置不在時為空。
+  string device_kind  = 15;
+  // 實體網卡的連線速率（Mb/s），用 ethtool 讀。不是實體網卡（tun、bridge、vlan 等）、
+  // 沒有 link、驅動沒有回報，都是 0。
+  uint32 speed_mbps   = 16;
+  // true = [monitor] extra_interfaces 列的裝置：只回報流量，不在 NetworkGet 裡，
+  // 也不能經 gRPC 設定；name 是裝置名稱。這些排在 NetworkGet 的介面後面，照名稱排序。
+  bool   monitor_only = 17;
 }
 
 message ResourceSnapshot {
@@ -617,7 +657,8 @@ message ResourceSnapshot {
   repeated DiskUsage disks = 3;
   uint64 uptime_seconds = 4;
   google.protobuf.Timestamp at = 5;
-  // 一筆 = NetworkGet 列出的一張介面，名稱與順序也相同。
+  // 先是 NetworkGet 列出的介面，名稱與順序相同；接著是 [monitor] extra_interfaces
+  // 列的、主機上有的裝置（monitor_only = true）。
   repeated InterfaceUsage interfaces = 6;
 }
 
