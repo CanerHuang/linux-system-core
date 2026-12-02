@@ -195,6 +195,10 @@ func toStatus(err error) error {
 		errors.Is(err, netctl.ErrNotListed), errors.Is(err, netctl.ErrNameTaken), errors.Is(err, netctl.ErrMTU),
 		errors.Is(err, netctl.ErrRefused):
 		code = codes.FailedPrecondition
+	case errors.Is(err, dnsctl.ErrNotRecorded):
+		// The takeover record has to be fixed or moved first; the message
+		// says which file.
+		code = codes.FailedPrecondition
 	case errors.Is(err, svcctl.ErrUnitNotFound), errors.Is(err, svcctl.ErrUnitMasked),
 		errors.Is(err, svcctl.ErrUnitAlias), errors.Is(err, svcctl.ErrUnitConditionFailed):
 		// The host or the params file has to change first; the message says

@@ -1,13 +1,18 @@
 package dnsctl
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 
 	"systemcore/internal/config"
 	"systemcore/internal/platform"
@@ -297,4 +302,146 @@ func statFile(t *testing.T, path string) os.FileInfo {
 		t.Fatal(err)
 	}
 	return info
+}
+
+// resolvedRunner answers as a host with systemd-resolved loaded and enabled.
+func resolvedRunner() *fake.Runner {
+	return &fake.Runner{Handle: func(c fake.Call) ([]byte, error) {
+		switch c.Args[0] {
+		case "show":
+			return []byte("loaded\n"), nil
+		case "is-enabled":
+			return []byte("enabled\n"), nil
+		}
+		return nil, nil
+	}}
+}
+
+// linkTo makes path a symlink to a stub resolv.conf holding content.
+func linkTo(t *testing.T, path, content string) string {
+	t.Helper()
+	stub := filepath.Join(t.TempDir(), "stub-resolv.conf")
+	if err := os.WriteFile(stub, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(stub, path); err != nil {
+		t.Fatal(err)
+	}
+	return stub
+}
+
+// TestNoRecordNoTakeover: with a takeover record that cannot be written —
+// damaged, or a state directory that cannot be made — no write replaces the
+// symlink: TakeOver, Apply and Reconcile alike fail with ErrNotRecorded,
+// naming the record and what to do, and resolved is neither stopped nor
+// disabled.
+func TestNoRecordNoTakeover(t *testing.T) {
+	damaged := t.TempDir()
+	if err := os.WriteFile(filepath.Join(damaged, platform.TakeoverFile), []byte("[[[ not toml\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	notADir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notADir, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for name, stateDir := range map[string]string{"damaged": damaged, "state dir": filepath.Join(notADir, "state")} {
+		t.Run(name, func(t *testing.T) {
+			run := resolvedRunner()
+			c, path := newController(t, run)
+			record := platform.NewTakeoverLog(stateDir)
+			c.RecordTakeover(record)
+			stub := linkTo(t, path, "nameserver 127.0.0.53\n")
+			s := dnsSetting([]string{"8.8.8.8"}, nil)
+			var logs bytes.Buffer
+			prev := log.Logger
+			log.Logger = zerolog.New(&logs)
+			defer func() { log.Logger = prev }()
+			for op, err := range map[string]error{
+				"TakeOver":  c.TakeOver(context.Background()),
+				"Apply":     c.Apply(context.Background(), s),
+				"Reconcile": c.Reconcile(context.Background(), s),
+			} {
+				if !errors.Is(err, ErrNotRecorded) || !strings.Contains(err.Error(), record.Path()) ||
+					!strings.Contains(err.Error(), "fix that file or move it away") {
+					t.Errorf("%s: %v", op, err)
+				}
+			}
+			if target, err := os.Readlink(path); err != nil || target != stub {
+				t.Errorf("the symlink was changed: %q %v", target, err)
+			}
+			for _, line := range run.Lines() {
+				if strings.Contains(line, " stop ") || strings.Contains(line, " disable ") {
+					t.Errorf("resolved was touched: %q", run.Lines())
+				}
+			}
+			if strings.Contains(logs.String(), "taking it over") {
+				t.Errorf("the log says it is taken over:\n%s", logs.String())
+			}
+		})
+	}
+}
+
+// TestWriteTakesOverALink: a symlink put back while the daemon runs is taken
+// over, and recorded, by the next write, even when what it points at says
+// what the setting does.
+func TestWriteTakesOverALink(t *testing.T) {
+	s := dnsSetting([]string{"8.8.8.8"}, nil)
+	for name, write := range map[string]func(c *Controller) error{
+		"Apply":     func(c *Controller) error { return c.Apply(context.Background(), s) },
+		"Reconcile": func(c *Controller) error { return c.Reconcile(context.Background(), s) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			run := resolvedRunner()
+			c, path := newController(t, run)
+			record := platform.NewTakeoverLog(t.TempDir())
+			c.RecordTakeover(record)
+			stub := linkTo(t, path, "nameserver 8.8.8.8\n")
+			if err := write(c); err != nil {
+				t.Fatal(err)
+			}
+			rec, err := record.Load()
+			if err != nil || rec == nil || rec.ResolvConf == nil || rec.ResolvConf.Target != stub {
+				t.Errorf("record %+v %v", rec, err)
+			}
+			if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
+				t.Fatalf("%s is not a regular file (%v)", path, err)
+			}
+			if got := readFile(t, path); got != "# systemcore wrote at 2026-10-31T04:00:00.000Z\nnameserver 8.8.8.8\n" {
+				t.Errorf("content %q", got)
+			}
+			if !slices.Contains(run.Lines(), "/bin/systemctl disable systemd-resolved.service") {
+				t.Errorf("calls %q", run.Lines())
+			}
+			// A regular file from then on: nothing more is recorded or run.
+			run.Reset()
+			if err := write(c); err != nil {
+				t.Fatal(err)
+			}
+			if lines := run.Lines(); len(lines) != 0 {
+				t.Errorf("calls on a regular file: %q", lines)
+			}
+		})
+	}
+}
+
+// TestRegularFileIsNotRecorded: a write over a regular file, or where there
+// is none, records nothing and runs nothing.
+func TestRegularFileIsNotRecorded(t *testing.T) {
+	run := &fake.Runner{}
+	c, path := newController(t, run)
+	stateDir := t.TempDir()
+	c.RecordTakeover(platform.NewTakeoverLog(stateDir))
+	s := dnsSetting([]string{"8.8.8.8"}, nil)
+	if err := c.Apply(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("nameserver 9.9.9.9\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Reconcile(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, platform.TakeoverFile)); !errors.Is(err, os.ErrNotExist) || len(run.Lines()) != 0 {
+		t.Errorf("record %v, calls %q", err, run.Lines())
+	}
 }

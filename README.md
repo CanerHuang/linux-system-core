@@ -130,6 +130,10 @@ systemCore 的 unit 是 `Type=notify`，daemon 在**服務以外的步驟都做�
   - `/usr/local/bin/systemcorectl`：連到上面的 `systemcorectl`
   - `/etc/logrotate.d/systemcore`：主機有 logrotate 才裝（每週，或滿 50 MB 時輪替，留 8 份，`copytruncate`）；沒有的話 log 不輪替，裝了 logrotate 後跑一次 `update.sh` 會補上
   - `[paths] state_dir`（預設 `/var/lib/systemcore`）：daemon 第一次接管時建立，放接管紀錄 `takeover.toml`
+- **`resolv.conf` 的接管與接管紀錄**：`[paths] resolv_conf` 是連結時，systemCore 每次要寫它之前都先接管：把連結指到哪裡記進接管紀錄，停用 systemd-resolved，再換成一般檔案。開機、經 gRPC 改 DNS、匯入、重置、退回舊設定都一樣；daemon 跑著時被換回連結（例如套件升級），下一次寫之前也照樣接管並記錄。
+  - 接管紀錄寫不進去時（紀錄內容壞掉或巢狀太深、`state_dir` 不能寫），就不接管：連結與 systemd-resolved 都不動，也不寫 `resolv.conf`。
+  - 開機時 DNS 步驟失敗，收斂狀態是 NOT_SERVING；經 gRPC 改 DNS 回 FailedPrecondition，設定退回。log 的 ERR 寫明紀錄檔的路徑。
+  - 把紀錄檔修好或移開之後，下一次收斂或 DNS 變更就照正常接管並記下來。`resolv.conf` 本來就是一般檔案時不記錄。
 - **唯讀檔**：不給 `--config` 就用發行包的範例，它的網卡是 `eth0`、`[default_setting]` 的位址也不會是這台的，所以實際安裝都要給這台自己的唯讀檔。
 - **流程**：
   1. 檢查主機：root、systemd、架構相符、還沒有安裝、唯讀檔指的 `iptables` 存在。缺的套件只說明要裝什麼，腳本不自己安裝。
