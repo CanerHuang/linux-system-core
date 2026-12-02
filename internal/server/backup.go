@@ -52,12 +52,13 @@ func (a *API) ConfigResetToDefault(ctx context.Context, _ *emptypb.Empty) (*empt
 
 // afterFullConverge follows an import or a reset. It refreshes the two pushed
 // views a full converge can change behind their backs, and the converge
-// health: one that succeeded put the whole box on the setting; one that
-// failed and was put back leaves the health as it was, and one whose put-back
-// failed has cleared it already.
+// health: one that succeeded put the whole box on the setting, unless there
+// are firewall rules the host refused before and still does, which the setting
+// has and the host does not; one that failed and was put back leaves the
+// health as it was, and one whose put-back failed has cleared it already.
 func (a *API) afterFullConverge(err error) {
 	if err == nil {
-		a.Converged(true)
+		a.Converged(len(a.d.Firewall.Status().Skipped) == 0)
 	}
 	a.publishNetwork()
 	a.d.Sampler.CheckNow()

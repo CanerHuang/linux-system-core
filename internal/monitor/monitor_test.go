@@ -209,7 +209,7 @@ func TestSampleHealth(t *testing.T) {
 // within a second of start, whatever cpu_sample_interval is.
 func TestFirstSnapshotComesSoon(t *testing.T) {
 	p := &config.Params{}
-	p.Monitor.CPUSampleInterval = config.Duration(time.Minute)
+	p.Monitor.CPUSampleInterval = config.NewDuration(time.Minute)
 	sm := NewSampler(p, platform.Systemctl{Path: "systemctl", Run: &fake.Runner{}})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

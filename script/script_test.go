@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -53,6 +54,7 @@ type lab struct {
 const fakeSystemctl = `#!/usr/bin/env bash
 # The fake systemctl: the unit's state is in $FAKE_STATE.
 echo "$*" >>"$FAKE_STATE/calls"
+if [ "$1" = --no-block ]; then shift; fi
 unit="${*: -1}"
 case "$1" in
     is-active)
@@ -61,10 +63,21 @@ case "$1" in
         exit 3 ;;
     show)
         case "$*" in
+            *NRestarts*)
+                # Each look is one more restart, once the daemon has begun to
+                # exit.
+                if [ -f "$FAKE_STATE/exits" ]; then
+                    n=$(($(cat "$FAKE_STATE/nrestarts" 2>/dev/null || echo 0) + 1))
+                    echo "$n" >"$FAKE_STATE/nrestarts"
+                    echo "$n"
+                else
+                    echo 0
+                fi ;;
             *MainPID*) if [ -f "$FAKE_STATE/active" ]; then cat "$FAKE_STATE/active"; else echo 0; fi ;;
             *LoadState*) cat "$FAKE_STATE/load/$unit" 2>/dev/null || echo not-found ;;
         esac ;;
     start | restart)
+        if [ -f "$FAKE_STATE/no-job" ]; then echo "Job for systemcore.service failed" >&2; exit 1; fi
         rm -f "$FAKE_STATE/active"
         v="$("$FAKE_DAEMON_DIR/systemcore" -version | awk '/^version:/ { print $2 }')"
         mkdir -p "$(dirname "$FAKE_LOG")"
@@ -76,6 +89,7 @@ case "$1" in
         fi
         echo "2026-11-29T00:00:00.002Z WRN netctl: taking over network management from a conflicting unit unit=networking.service" >>"$FAKE_LOG"
         echo "2026-11-29T00:00:00.003Z INF daemon: startup converge done" >>"$FAKE_LOG"
+        rm -f "$FAKE_STATE/exits" "$FAKE_STATE/nrestarts"
         echo 4242 >"$FAKE_STATE/active" ;;
     stop) rm -f "$FAKE_STATE/active" ;;
     disable) if [ "$2" = --now ]; then rm -f "$FAKE_STATE/active"; fi ;;
@@ -354,7 +368,7 @@ func TestInstall(t *testing.T) {
 		t.Error("a setting was written")
 	}
 	calls := l.calls()
-	for _, want := range []string{"daemon-reload", "enable systemcore.service", "start systemcore.service"} {
+	for _, want := range []string{"daemon-reload", "enable systemcore.service", "--no-block start systemcore.service"} {
 		if !slices.Contains(calls, want) {
 			t.Errorf("no %q in %q", want, calls)
 		}
@@ -379,7 +393,7 @@ func TestInstallAsks(t *testing.T) {
 	// And carries on the next time.
 	out, code = l.run(rel, "install.sh", nil, "--yes", "--no-start")
 	if code != 0 || !strings.Contains(out, "carrying on an install that stopped part way") || !strings.Contains(out, "--no-start: it starts at the next boot") ||
-		slices.Contains(l.calls(), "start systemcore.service") {
+		slices.Contains(l.calls(), "--no-block start systemcore.service") {
 		t.Errorf("again: exit %d:\n%s", code, out)
 	}
 }
@@ -525,7 +539,7 @@ func TestUpdate(t *testing.T) {
 	if out, _ := exec.Command(filepath.Join(prev, "systemcore"), "-version").Output(); !strings.Contains(string(out), "v0.1.0") {
 		t.Errorf(".prev has %s", out)
 	}
-	if calls := l.calls(); !slices.Contains(calls, "restart systemcore.service") {
+	if calls := l.calls(); !slices.Contains(calls, "--no-block restart systemcore.service") {
 		t.Errorf("calls %q", calls)
 	}
 	if matches, _ := filepath.Glob(filepath.Join(backup, "systemcore-*.tar.gz")); len(matches) != 1 ||
@@ -572,7 +586,7 @@ func TestUpdateCheckFails(t *testing.T) {
 		t.Errorf("version %s, .prev %q, .prev.new there: %v", l.version(), l.prevVersion(), exists(filepath.Join(l.prefix, ".prev.new")))
 	}
 	for _, c := range l.calls() {
-		if strings.HasPrefix(c, "restart") || strings.HasPrefix(c, "stop") || strings.HasPrefix(c, "start") {
+		if c = strings.TrimPrefix(c, "--no-block "); strings.HasPrefix(c, "restart") || strings.HasPrefix(c, "stop") || strings.HasPrefix(c, "start") {
 			t.Errorf("restarted: %q", c)
 		}
 	}
@@ -661,6 +675,84 @@ func TestUpdateNeitherComesUp(t *testing.T) {
 	if code != 0 || !strings.Contains(out, "an earlier upgrade stopped half way and left "+stage+"/ (v0.2.0 (abc1234, 261129)); removed it") ||
 		exists(stage) || l.version() != "v0.3.0" || l.prevVersion() != "v0.2.0" {
 		t.Errorf("next: exit %d, %s, .prev %q:\n%s", code, l.version(), l.prevVersion(), out)
+	}
+}
+
+// TestUpdateKeepsExiting: a new version systemd has to start again and again
+// is given up on long before the time is up, and says so.
+func TestUpdateKeepsExiting(t *testing.T) {
+	l, rel := installed(t)
+	l.set("bad-version", "v0.2.0")
+	l.set("exits", "")
+	out, code := l.run(rel, "update.sh", []string{"SYSTEMCORE_HEALTH_WAIT=60"}, "--yes")
+	if code != 1 || !strings.Contains(out, "the new version keeps exiting (systemd has started it again 2 times): going back to v0.1.0") ||
+		!strings.Contains(out, "was put back and runs") {
+		t.Errorf("exit %d:\n%s", code, out)
+	}
+	if l.version() != "v0.1.0" {
+		t.Errorf("installed %s", l.version())
+	}
+}
+
+// TestJobNotTaken: systemd refusing the job is a start that did not come up,
+// handled as one and not the end of the script: the install says what
+// systemd and the log say, an upgrade goes back.
+func TestJobNotTaken(t *testing.T) {
+	l := newLab(t)
+	l.set("no-job", "")
+	rel := l.release("r1", "v0.1.0", false)
+	out, code := l.run(rel, "install.sh", nil, "--yes")
+	if code != 1 || !strings.Contains(out, "systemcore could not be started: systemd did not take the job (above)") ||
+		!strings.Contains(out, "fake journal") || !exists(filepath.Join(l.unitDir, "systemcore.service")) {
+		t.Errorf("install: exit %d:\n%s", code, out)
+	}
+
+	l, rel = installed(t)
+	l.set("no-job", "")
+	out, code = l.run(rel, "update.sh", nil, "--yes")
+	if code != 1 || !strings.Contains(out, "the new version could not be started: systemd did not take the job: going back to v0.1.0") ||
+		!strings.Contains(out, "the previous version did not come up either") || l.version() != "v0.1.0" {
+		t.Errorf("update: exit %d, %s:\n%s", code, l.version(), out)
+	}
+
+	l, rel = installed(t)
+	must(t, os.Remove(filepath.Join(l.state, "active")))
+	if out, code := l.run(rel, "update.sh", nil, "--yes"); code != 0 {
+		t.Fatalf("upgrade: exit %d:\n%s", code, out)
+	}
+	l.set("no-job", "")
+	out, code = l.run(rel, "update.sh", nil, "--yes", "--rollback")
+	if code != 1 || !strings.Contains(out, "v0.1.0 could not be started: systemd did not take the job (above)") {
+		t.Errorf("rollback: exit %d:\n%s", code, out)
+	}
+}
+
+// TestUnitFile: the daemon says when it is ready, the network's units wait for
+// it, and the scripts wait longer than it can take and less than systemd does.
+func TestUnitFile(t *testing.T) {
+	raw, err := os.ReadFile("../systemd/systemcore.service")
+	must(t, err)
+	unit := string(raw)
+	for _, want := range []string{"Type=notify\n", "TimeoutStartSec=90\n", "After=network-pre.target\n",
+		"Before=network.target network-online.target\n", "Wants=network.target\n", "WantedBy=multi-user.target\n"} {
+		if !strings.Contains(unit, want) {
+			t.Errorf("the unit lacks %q", want)
+		}
+	}
+	for _, not := range []string{"\nAfter=network-online.target", "Wants=network-online.target"} {
+		if strings.Contains(unit, not) {
+			t.Errorf("the unit has %q: it would wait for itself", strings.TrimSpace(not))
+		}
+	}
+	common, err := os.ReadFile("lib/common.sh")
+	must(t, err)
+	m := regexp.MustCompile(`SYSTEMCORE_HEALTH_WAIT:-(\d+)}`).FindSubmatch(common)
+	wait, _ := strconv.Atoi(string(m[1]))
+	if wait <= 60 || wait >= 90 {
+		t.Errorf("the scripts wait %d seconds: the daemon is ready at the latest after 60, and systemd gives up after 90", wait)
+	}
+	if update, err := os.ReadFile("update.sh"); err != nil || !strings.Contains(string(update), fmt.Sprintf("not within %d seconds", wait)) {
+		t.Errorf("update.sh does not say it waits %d seconds (%v)", wait, err)
 	}
 }
 

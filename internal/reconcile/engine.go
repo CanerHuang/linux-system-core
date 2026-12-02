@@ -30,10 +30,12 @@ type Step struct {
 	Name      string
 	Apply     func(ctx context.Context, s *config.Setting) error
 	Reconcile func(ctx context.Context, s *config.Setting) error
-	// Fatal stops the run when this step fails: the steps after it assume
-	// what it set up. Everything else is logged and skipped over, so one
-	// broken service never keeps the firewall from going up or the API from
-	// coming up.
+	// Fatal stops a full run when this step fails: the steps after it assume
+	// what it set up, and there is an old setting to put back. A startup run
+	// never stops — with nothing to put back, stopping would only leave more
+	// of the box not set up. Everything else is logged and skipped over, so
+	// one broken service never keeps the firewall from going up or the API
+	// from coming up.
 	Fatal bool
 }
 
@@ -59,6 +61,8 @@ var ErrAborted = errors.New("converge aborted")
 // Engine runs the steps in order.
 type Engine struct {
 	steps []Step
+	// OnStart, when set, is told each step as it begins.
+	OnStart func(step string)
 	// OnResult, when set, sees every step's outcome (nil on success), so the
 	// health view can show the last error per subsystem.
 	OnResult func(step string, err error)
@@ -75,24 +79,29 @@ func (e *Engine) Steps() []string {
 	return out
 }
 
-// Startup is the diff-aware converge run once at daemon start (INV-01).
+// Startup is the diff-aware converge run once at daemon start (INV-01). Every
+// step runs, whatever fails before it.
 func (e *Engine) Startup(ctx context.Context, s *config.Setting) error {
-	return e.run(ctx, s, "startup", func(st Step) func(context.Context, *config.Setting) error { return st.Reconcile })
+	return e.run(ctx, s, "startup", false, func(st Step) func(context.Context, *config.Setting) error { return st.Reconcile })
 }
 
 // Full is the converge an operator asked for — a config import or a reset to
-// defaults: every subsystem regenerates and restarts (INV-01).
+// defaults: every subsystem regenerates and restarts (INV-01). A Fatal step
+// that fails ends it.
 func (e *Engine) Full(ctx context.Context, s *config.Setting) error {
-	return e.run(ctx, s, "full", func(st Step) func(context.Context, *config.Setting) error { return st.Apply })
+	return e.run(ctx, s, "full", true, func(st Step) func(context.Context, *config.Setting) error { return st.Apply })
 }
 
-func (e *Engine) run(ctx context.Context, s *config.Setting, mode string,
+func (e *Engine) run(ctx context.Context, s *config.Setting, mode string, stop bool,
 	pick func(Step) func(context.Context, *config.Setting) error) error {
 	var errs []error
 	for _, st := range e.steps {
 		if err := ctx.Err(); err != nil {
 			errs = append(errs, err)
 			break
+		}
+		if e.OnStart != nil {
+			e.OnStart(st.Name)
 		}
 		start := time.Now()
 		err := pick(st)(ctx, s)
@@ -104,7 +113,7 @@ func (e *Engine) run(ctx context.Context, s *config.Setting, mode string,
 			continue
 		}
 		errs = append(errs, &StepError{Step: st.Name, Err: err})
-		if st.Fatal {
+		if st.Fatal && stop {
 			log.Error().Err(err).Str("step", st.Name).Str("mode", mode).Msg("reconcile: fatal step failed; remaining steps skipped")
 			errs = append(errs, fmt.Errorf("%w after %s", ErrAborted, st.Name))
 			break

@@ -109,7 +109,11 @@ func (n NetworkParams) checkNameList(where string, list []string) error {
 		if strings.Contains(stem, "*") || prefix && stem == "" {
 			return fmt.Errorf("%s %q: \"*\" may only end a name, after at least one character", at, item)
 		}
-		if err := checkDeviceName(at, stem); err != nil {
+		check := checkDeviceName
+		if prefix {
+			check = checkDeviceChars
+		}
+		if err := check(at, stem); err != nil {
 			return err
 		}
 		if !prefix && n.Hidden(item) {

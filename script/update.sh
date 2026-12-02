@@ -31,10 +31,11 @@
 # converge runs again: addresses and routes already as the setting has them
 # are not touched; the firewall's chains are built again, all of them in one
 # transaction, so there is no moment without them, and their counters start
-# from zero. When the new version does not come up within 30 seconds, the
-# previous one is put back (programs, unit, and the setting as it was before
-# the upgrade) and started again. An upgrade that does not go through leaves
-# <prefix>/.prev/ as it was, so --rollback still goes back to what it did.
+# from zero. When the new version does not come up — not within 75 seconds, or
+# it keeps exiting — the previous one is put back (programs, unit, and the
+# setting as it was before the upgrade) and started again. An upgrade that does
+# not go through leaves <prefix>/.prev/ as it was, so --rollback still goes
+# back to what it did.
 
 set -euo pipefail
 # shellcheck source=lib/common.sh
@@ -219,19 +220,17 @@ install_new_unit() {
 restart_service() {
     STARTED_AT="$(log_size)"
     info "restarting: the management connections drop for a moment"
-    systemctl restart "${UNIT}"
-    if wait_healthy; then
+    if bring_up restart; then
         promote_running
         return 0
     fi
     local failed_log
     failed_log="$(log_since "${STARTED_AT}")"
-    warn "the new version did not come up within ${HEALTH_WAIT} seconds: going back to ${OLD_VERSION}"
+    warn "the new version ${NOT_UP}: going back to ${OLD_VERSION}"
     systemctl stop "${UNIT}" || true
     put_back "${STAGE_DIR}" unit setting
     STARTED_AT="$(log_size)"
-    systemctl start "${UNIT}"
-    if ! wait_healthy; then
+    if ! bring_up start; then
         show_failure "${STARTED_AT}"
         die "the previous version did not come up either (above)" \
             "It is in place, and what it was is still in ${STAGE_DIR}/ (its programs, template/, unit, and the params file and setting from before the upgrade)." \
@@ -324,10 +323,9 @@ rollback() {
     step "Restart the service"
     STARTED_AT="$(log_size)"
     info "restarting: the management connections drop for a moment"
-    systemctl restart "${UNIT}"
-    if ! wait_healthy; then
+    if ! bring_up restart; then
         show_failure "${STARTED_AT}"
-        die "${OLD_VERSION% (*} did not come up within ${HEALTH_WAIT} seconds (above)" \
+        die "${OLD_VERSION% (*} ${NOT_UP} (above)" \
             "${NEW_VERSION% (*} is in ${PREV_DIR}/: update.sh --rollback again goes back to it."
     fi
     step "Done"

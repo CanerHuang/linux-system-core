@@ -407,8 +407,17 @@ message FirewallRuleLimit {
   repeated PortRange ports = 4;
 }
 
+// FirewallSkippedRule 是設定裡有、主機上沒裝上的一筆規則。IPv4 與 IPv6 分開算，
+// 同一筆規則可能只有一邊沒裝上。
+message FirewallSkippedRule {
+  string kind = 1;    // input / forward / dnat / snat
+  string name = 2;    // 規則的名稱
+  string family = 3;  // ipv4 / ipv6
+  string reason = 4;  // 主機拒絕的原因
+}
+
 message FirewallState {
-  // 防火牆功能的總開關。
+  // 防火牆功能的總開關（setting 寫的值）。主機上實際的狀態看 state。
   bool enabled = 1;
   // 總開關本身是否接受 API 變更（[firewall].control）。
   bool control = 2;
@@ -421,6 +430,22 @@ message FirewallState {
   FirewallRuleLimit forward_limit = 7;
   FirewallRuleLimit dnat_limit = 8;
   FirewallRuleLimit snat_limit = 9;
+  // 主機上實際的狀態，每次套用防火牆之後更新：
+  //   in_place     在位：INPUT 與 FORWARD 的政策是 DROP，鏈也接上了。last_error 是空的時設定
+  //                裡的規則都裝上了；不是空的時最後一次套用沒有做完，沒做到的鏈維持原本的內容
+  //   partial      部分規則沒裝：政策是 DROP，但 skipped 列出的規則沒裝上。last_error 除了這些
+  //                規則以外還有別的內容時，最後一次套用另有步驟失敗
+  //   unprotected  沒有保護：設定是開的，但主機上確實沒有過濾（政策不是 DROP 或鏈沒接上）
+  //   off          關閉：設定是關的
+  // 空 = daemon 還沒套用過；last_error 不是空的時，最後一次套用失敗，又問不到主機現在的過濾
+  // 是什麼（這個 daemon 之前也沒有判斷過），所以不能確認。
+  string state = 10;
+  // 沒裝上的規則（主機拒絕，或鏈建不起來）。變更之前就已經沒裝上、內容沒有變的規則，
+  // 變更會成功而它還在這裡。
+  repeated FirewallSkippedRule skipped = 11;
+  // 最後一次套用的錯誤訊息，一行一個：沒裝上的規則各一行，另有步驟失敗時多出別的行。
+  // 完全成功時是空的。
+  string last_error = 12;
 }
 
 message FirewallSetRequest {

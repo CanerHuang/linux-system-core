@@ -8,6 +8,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"systemcore/internal/platform/fake"
 	api "systemcore/pkg/api/v1"
 )
 
@@ -48,5 +49,30 @@ func TestServiceConfigSetListsEveryVar(t *testing.T) {
 	msg := status.Convert(err).Message()
 	if code(err) != codes.InvalidArgument || !strings.Contains(msg, "vars.bogus1") || !strings.Contains(msg, "vars.bogus2") {
 		t.Errorf("got %v", err)
+	}
+}
+
+// TestTooDeepIsInvalidArgument: a payload nested millions deep is a mistake
+// of the caller's, said briefly; nothing is applied.
+func TestTooDeepIsInvalidArgument(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	before := h.store.Setting()
+	for _, table := range []string{"", "service.snmp.vars"} {
+		for shape, doc := range fake.DeepTOML(table, 3_000_000) {
+			blob := &api.ConfigBlob{Content: []byte(doc)}
+			for name, err := range map[string]error{
+				"import":   second(h.api.ConfigImport(ctx, blob)),
+				"validate": second(h.api.ConfigValidate(ctx, blob)),
+			} {
+				msg := status.Convert(err).Message()
+				if code(err) != codes.InvalidArgument || !strings.HasPrefix(msg, "parse: line ") || len(msg) > 200 {
+					t.Errorf("%s, %s %s: %v: %.200s", name, shape, table, code(err), msg)
+				}
+			}
+		}
+	}
+	if h.store.Setting() != before {
+		t.Error("the setting changed")
 	}
 }

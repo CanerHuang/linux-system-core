@@ -13,7 +13,7 @@ import (
 // TestKernelParamsOnARealKernel runs the converges against the kernel in a
 // namespace of its own, every call on the namespace's thread: [network.kernel]
 // on every device, an interface's own three, IPv6 off refusing nothing the
-// setting has, and ip_forward = 1 only from ConvergeForwarding.
+// setting has, and forwarding, IPv4 and IPv6, on only from ConvergeForwarding.
 func TestKernelParamsOnARealKernel(t *testing.T) {
 	ns := startNetns(t)
 	ns.ip("link add d0 type dummy", "link add d1 type dummy", "link add other0 type dummy")
@@ -45,8 +45,8 @@ func TestKernelParamsOnARealKernel(t *testing.T) {
 				t.Errorf("[network.kernel] not on %s", dev)
 			}
 		}
-		if get(platform.IPv6Forwarding, platform.ConfAll) != 1 {
-			t.Error("ipv6_forwarding")
+		if get(platform.IPv6Forwarding, platform.ConfAll) != 0 {
+			t.Error("ipv6_forwarding on before the forwarding step")
 		}
 		if err := c.ConvergeInterfaces(ctx, s); err != nil {
 			t.Fatalf("interfaces: %v", err)
@@ -61,8 +61,20 @@ func TestKernelParamsOnARealKernel(t *testing.T) {
 		if get(platform.IPv4Forwarding, "d0") != 1 || get(platform.IPv4Forwarding, "other0") != 0 {
 			t.Error("ip_forward = 1 on wan alone")
 		}
+		if get(platform.IPv6Forwarding, platform.ConfAll) != 1 {
+			t.Error("ipv6_forwarding not on after the forwarding step")
+		}
+		d0, _ := ns.nl.LinkByName("d0")
+		addrs, _ := ns.nl.AddrList(d0.Index)
+		kept := false
+		for _, a := range addrs {
+			kept = kept || a.Prefix == netip.MustParsePrefix("2001:db8::1/64")
+		}
+		if !kept {
+			t.Errorf("IPv6 forwarding going on after the addresses took d0's away: %v", addrs)
+		}
 		d1, _ := ns.nl.LinkByName("d1")
-		addrs, _ := ns.nl.AddrList(d1.Index)
+		addrs, _ = ns.nl.AddrList(d1.Index)
 		for _, a := range addrs {
 			if a.Prefix.Addr().Is6() {
 				t.Errorf("an IPv6 address on d1 with IPv6 off: %v", a.Prefix)

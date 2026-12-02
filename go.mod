@@ -4,7 +4,7 @@ go 1.25.0
 
 require (
 	github.com/mdlayher/netlink v1.11.2
-	github.com/pelletier/go-toml/v2 v2.3.1
+	github.com/pelletier/go-toml/v2 v2.4.3
 	github.com/rs/zerolog v1.35.1
 	golang.org/x/sys v0.47.0
 	google.golang.org/grpc v1.83.2

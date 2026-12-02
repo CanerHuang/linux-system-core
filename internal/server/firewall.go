@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"slices"
 
 	"google.golang.org/grpc/codes"
@@ -10,21 +11,25 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"systemcore/internal/config"
+	"systemcore/internal/platform"
 	api "systemcore/pkg/api/v1"
 )
 
 func (a *API) FirewallGet(context.Context, *emptypb.Empty) (*api.FirewallState, error) {
-	return firewallToPB(a.p, a.d.Store.Setting()), nil
+	return firewallToPB(a.p, a.d.Store.Setting(), a.d.Firewall.Status()), nil
 }
 
-// applyFirewall converges the firewall, and then IPv4 forwarding: an
-// interface's ip_forward = 1 waits while the firewall's last update has
-// failed, and this may be the update that puts it in place.
+// applyFirewall converges the firewall, and then forwarding: forwarding that
+// is on in the setting waits while the filter is not in place, and this may
+// be the update that puts it in place. Putting the host back may leave rules
+// out of the filter and still put it in place, so there forwarding follows
+// whether or not the firewall failed.
 func (a *API) applyFirewall(ctx context.Context, s *config.Setting) error {
-	if err := a.d.Firewall.Apply(ctx, s); err != nil {
+	err := a.d.Firewall.Apply(ctx, s)
+	if err != nil && !platform.IsRestoring(ctx) {
 		return err
 	}
-	return a.d.Net.ConvergeForwarding(ctx, s)
+	return errors.Join(err, a.d.Net.ConvergeForwarding(ctx, s))
 }
 
 // FirewallSet flips the master switch. With [firewall].control = false the

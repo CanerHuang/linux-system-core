@@ -209,13 +209,13 @@ start_service() {
     fi
     STARTED_AT="$(log_size)"
     info "starting: systemcore takes the network over"
-    systemctl start "${UNIT}"
-    if ! wait_healthy; then
-        show_failure "${STARTED_AT}"
-        die "systemcore did not come up within ${HEALTH_WAIT} seconds (above)" \
-            "systemd starts it again every 10 seconds. Fix what the log says, then: systemctl restart ${UNIT}." \
-            "Or take it off again, giving the network back: ./uninstall.sh"
+    if bring_up start; then
+        return 0
     fi
+    show_failure "${STARTED_AT}"
+    die "systemcore ${NOT_UP} (above)" \
+        "systemd starts it again every 10 seconds. Fix what the log says, then: systemctl restart ${UNIT}." \
+        "Or take it off again, giving the network back: ./uninstall.sh"
 }
 
 print_summary() {

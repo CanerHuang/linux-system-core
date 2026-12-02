@@ -47,6 +47,9 @@ func Run(ctx context.Context, store *config.Store) error {
 		ev.Msg("daemon: setting lacked these control = true services; filled them in from [default_setting]")
 	}
 
+	ready := newReadiness(platform.NewNotifier(), processStart)
+	defer ready.stop()
+
 	run := platform.ExecRunner{Timeout: p.System.Cmd.Timeout.AsDuration()}
 	sc := platform.Systemctl{Path: p.Paths.Systemctl, Run: run}
 	nl, err := platform.NewNetlink()
@@ -59,7 +62,7 @@ func Run(ctx context.Context, store *config.Store) error {
 	sampler := monitor.NewSampler(p, sc)
 	net := netctl.New(p, nl, sc)
 	fw := fwctl.New(p, run)
-	net.ForwardAfter(fw.LastFailed)
+	net.ForwardAfter(fw.MayForward4, fw.MayForward6)
 	dns := dnsctl.New(p, sc)
 	// What the takeover changes is noted for systemcore -release.
 	takeover := platform.NewTakeoverLog(p.Paths.StateDir)
@@ -77,8 +80,11 @@ func Run(ctx context.Context, store *config.Store) error {
 		// logged and the steps go on, and an import or a reset is not
 		// refused over it.
 		{Name: "netctl.kernel", Apply: logOnly("netctl.kernel", net.ConvergeKernel), Reconcile: net.ConvergeKernel},
-		// The only fatal step: with the interfaces not set up, the rest
-		// would converge a box that is not on the network it was told to be.
+		// The only fatal step: an import or a reset whose interfaces do not
+		// go in ends there and the old setting is put back, rather than
+		// converging the rest of a box that is not on the network it was
+		// told to be. At startup there is nothing to put back, and the rest
+		// goes on.
 		//
 		// Startup is lenient about what the host lacks — a NIC without an
 		// alternative name that is not plugged in, a VLAN's parent that is
@@ -91,16 +97,16 @@ func Run(ctx context.Context, store *config.Store) error {
 		// not keep the firewall from going up.
 		{Name: "netctl.routes", Apply: net.ConvergeRoutes, Reconcile: net.ReconcileRoutes},
 		reconcile.StepOf("fwctl", fw, false),
-		// IPv4 forwarding goes on only after the firewall step, so it is
-		// never on while FORWARD is still open; turning it off is the
-		// interfaces step's.
-		{Name: "netctl.forwarding", Apply: net.ConvergeForwarding, Reconcile: net.ConvergeForwarding},
+		// Forwarding goes on only after the firewall step, so it is never on
+		// while FORWARD is still open; turning it off is the steps' before
+		// it.
+		{Name: "netctl.forwarding", Apply: net.ConvergeForwarding, Reconcile: net.ReconcileForwarding},
 		reconcile.StepOf("dnsctl", dns, false),
 		reconcile.StepOf("hostctl", host, false),
 		reconcile.StepOf("tzctl", tz, false),
 	}
 	for _, svc := range services.Services() {
-		steps = append(steps, reconcile.StepOf("svc."+svc.Name(), svc, false))
+		steps = append(steps, reconcile.StepOf(servicePrefix+svc.Name(), svc, false))
 	}
 	engine := reconcile.New(steps...)
 
@@ -138,6 +144,7 @@ func Run(ctx context.Context, store *config.Store) error {
 	// ---- startup sequence ----
 
 	// 1. A box without a working iptables cannot be protected; refuse.
+	ready.step("checking iptables")
 	if err := fw.Probe(ctx); err != nil {
 		return fmt.Errorf("firewall probe: %w", err)
 	}
@@ -148,16 +155,21 @@ func Run(ctx context.Context, store *config.Store) error {
 	if err := services.Verify(ctx, store.Setting()); err != nil {
 		log.Error().Err(err).Msg("daemon: some enabled services have a unit systemctl cannot drive on this host")
 	}
+	ready.step("taking over the network")
 	// 3. Every declared NIC must exist before any network manager is
 	//    stopped; TakeOver checks that first.
 	if err := net.TakeOver(ctx); err != nil {
 		return fmt.Errorf("network takeover: %w", err)
 	}
 	// From here on nothing is fatal.
+	ready.step("taking over resolv.conf")
 	if err := dns.TakeOver(ctx); err != nil {
 		log.Error().Err(err).Msg("daemon: resolv.conf takeover failed")
 	}
+	unfollow := ready.follow(engine)
 	err = engine.Startup(ctx, store.Setting())
+	unfollow()
+	ready.finished()
 	api.Converged(err == nil)
 	if err != nil {
 		log.Error().Err(err).Msg("daemon: startup converge finished with errors; serving anyway so they can be fixed")

@@ -8,6 +8,7 @@ import (
 
 	"systemcore/internal/config"
 	"systemcore/internal/monitor"
+	"systemcore/internal/subsys/fwctl"
 	"systemcore/internal/subsys/netctl"
 	api "systemcore/pkg/api/v1"
 )
@@ -92,14 +93,34 @@ func routesFromPB(routes []*api.Route) []config.SettingRoute {
 	return out
 }
 
-func firewallToPB(p *config.Params, s *config.Setting) *api.FirewallState {
+// firewallState is the string the API has for what fwctl says the filter is.
+func firewallState(st fwctl.State) string {
+	switch st {
+	case fwctl.StateInPlace:
+		return "in_place"
+	case fwctl.StatePartial:
+		return "partial"
+	case fwctl.StateUnprotected:
+		return "unprotected"
+	case fwctl.StateOff:
+		return "off"
+	}
+	return ""
+}
+
+func firewallToPB(p *config.Params, s *config.Setting, st fwctl.Status) *api.FirewallState {
 	fw := p.Firewall
 	out := &api.FirewallState{
 		Enabled:      s.Firewall.Enabled,
+		State:        firewallState(st.State),
+		LastError:    st.LastError,
 		Control:      fw.Control,
 		ForwardLimit: &api.FirewallRuleLimit{Max: uint32(fw.Forward.Max), Control: fw.Forward.Controlled(), Interfaces: slices.Clone(fw.Forward.Interfaces)},
 		DnatLimit:    &api.FirewallRuleLimit{Max: uint32(fw.Dnat.Max), Control: fw.Dnat.Controlled(), Ports: portRangesToPB(fw.Dnat.PortRanges())},
 		SnatLimit:    &api.FirewallRuleLimit{Max: uint32(fw.Snat.Max), Control: fw.Snat.Controlled(), Interfaces: slices.Clone(fw.Snat.Interfaces)},
+	}
+	for _, sk := range st.Skipped {
+		out.Skipped = append(out.Skipped, &api.FirewallSkippedRule{Kind: sk.Kind, Name: sk.Name, Family: sk.Family, Reason: sk.Reason})
 	}
 	for _, name := range p.InputNames() {
 		spec := p.Firewall.Input[name]

@@ -19,6 +19,28 @@
 // half-built chain" (INV-06). Turning the firewall off runs the other way
 // round: open the policies first, then tear down (INV-07).
 //
+// Rules the host refuses do not count as such a failure when there is no
+// setting to fall back on: at startup, when the old setting is put back
+// after a failed change, and when the filter follows a network change, the
+// rules a restore refuses are left out, the rest go in and the policies are
+// set all the same. A change from the API is strict instead, about what it
+// brings with it: a rule refused that was not left out before the change, as
+// the change has it, refuses the change as a whole, and the caller is told
+// which. A rule that was left out before and is the same still — the same
+// kind, name and family, rendering the same lines — stays left out, and does
+// not: otherwise a box with two of them could not have one turned off. The
+// failed steps other than a restore — base rules, chains, policies — have no
+// rule to leave out, and leave the policies as they are either way.
+//
+// A rule is one [firewall.input.<name>], one forward, dnat or snat rule, in
+// one family: leaving it out of IPv4 does not leave it out of IPv6. Which
+// rule a restore failed on is found by putting each alone in a chain of its
+// own that nothing jumps to; the chains in use change only by one restore,
+// so nothing is open or closed for a moment on the way. Before that, a plain
+// rule that needs no module is tried in it: when it does not go in either,
+// it is the tool that does not work, no rule is to blame, and the failure is
+// one of the steps that have none — the chains in use stay as they are.
+//
 // The nat table is touched only while a dnat or snat rule is enabled: a box
 // without one never gets the table, and one that had them gets its chains
 // and jumps removed.
@@ -33,6 +55,8 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,6 +71,10 @@ import (
 // chain is the filter-table chain this package owns outright. Nothing else
 // writes to it, which is what lets a restore replace its contents wholesale.
 const chain = "SYSTEMCORE"
+
+// tryChain is where diagnose tries rules one by one: nothing jumps to it, and
+// it is deleted again.
+const tryChain = "SYSTEMCORE-TRY"
 
 // maxDuplicates bounds the loops that delete a rule until it is gone. A rule
 // is only ever inserted after -C says it is absent, so one copy is the norm;
@@ -110,22 +138,24 @@ type Controller struct {
 	mu sync.Mutex
 	v4 family
 	// v6 is nil when IPv6 is not managed: the ip6tables paths are empty, or
-	// the startup probe found ip6tables unusable.
-	v6 *family
-	// lastFailed is whether the last Apply or Reconcile failed.
-	lastFailed atomic.Bool
+	// the startup probe found ip6tables unusable, which unusable then names.
+	v6       *family
+	unusable string
+	// placed is, by family, whether its filter is in place, and skipped, by
+	// family and section, which rules are missing from it: a section keeps
+	// its own until it is filled again, so what a failure leaves untouched
+	// keeps what is known of it. mu guards both; what the others may read is
+	// in status.
+	placed  map[string]placement
+	skipped map[string]map[string][]missing
+	status  atomic.Pointer[published]
 
 	// net maps the setting's interface names to devices.
 	net config.NetworkParams
-	// applied is what the last Apply that succeeded put in place, for
-	// Refresh to compare against.
+	// applied is what the last Apply that put every rule in place put there,
+	// for Refresh to compare against.
 	applied string
 }
-
-// LastFailed reports whether the last Apply or Reconcile failed: the filter
-// may then be anywhere between the old rules and the new, FORWARD's policy
-// included.
-func (c *Controller) LastFailed() bool { return c.lastFailed.Load() }
 
 // New builds a controller for the firewall in p. Rules are taken in
 // declaration order, which is the order they enter the chain.
@@ -137,7 +167,9 @@ func New(p *config.Params, run platform.Runner) *Controller {
 
 func newController(fw config.FirewallParams, order []string, run platform.Runner) *Controller {
 	c := &Controller{
-		run: run,
+		run:     run,
+		placed:  map[string]placement{},
+		skipped: map[string]map[string][]missing{},
 		v4: family{
 			name:     "ipv4",
 			iptables: fw.IPTables,
@@ -160,48 +192,55 @@ func newController(fw config.FirewallParams, order []string, run platform.Runner
 	for _, name := range order {
 		c.rules = append(c.rules, rule{name: name, spec: fw.Input[name]})
 	}
+	c.status.Store(&published{manages6: c.v6 != nil})
 	return c
 }
 
 // Probe checks the tools before the daemon touches anything else.
 //
-// iptables not working is fatal: the daemon would otherwise run believing it
-// guards the host while nothing is enforced. ip6tables not working is not —
-// a kernel booted with ipv6.disable=1 has no v6 to protect — so v6 is
-// switched off for the rest of this process with a warning. Failing the
-// daemon over it would take the management plane down for a family that
-// does not exist.
+// iptables or iptables-restore not working is fatal: the daemon would
+// otherwise run believing it guards the host while nothing is enforced.
+// ip6tables or ip6tables-restore not working is not — a kernel booted with
+// ipv6.disable=1 has no v6 to protect — so v6 is switched off for the rest of
+// this process with a warning. Failing the daemon over it would take the
+// management plane down for a family that does not exist.
 func (c *Controller) Probe(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, err := c.run.Run(ctx, nil, c.v4.iptables, "-V"); err != nil {
-		return fmt.Errorf("probe iptables: %w", err)
-	}
-	if c.v6 != nil {
-		if _, err := c.run.Run(ctx, nil, c.v6.iptables, "-V"); err != nil {
-			log.Warn().Err(err).Msg("fwctl: ip6tables is not usable; IPv6 will not be firewalled")
-			c.v6 = nil
+	for _, tool := range []struct{ key, path string }{{"iptables", c.v4.iptables}, {"iptables_restore", c.v4.restore}} {
+		if _, err := c.run.Run(ctx, nil, tool.path, "-V"); err != nil {
+			return fmt.Errorf("firewall.%s %q: probe %s: %w", tool.key, tool.path, strings.ReplaceAll(tool.key, "_", "-"), err)
 		}
 	}
+	if c.v6 != nil {
+		for _, tool := range []struct{ key, path string }{{"ip6tables", c.v6.iptables}, {"ip6tables_restore", c.v6.restore}} {
+			if _, err := c.run.Run(ctx, nil, tool.path, "-V"); err != nil {
+				log.Warn().Err(err).Str("tool", "firewall."+tool.key).
+					Msg("fwctl: ip6tables is not usable; IPv6 will not be firewalled")
+				c.v6, c.unusable = nil, fmt.Sprintf("firewall.%s %q", tool.key, tool.path)
+				break
+			}
+		}
+	}
+	st := *c.status.Load()
+	st.manages6 = c.v6 != nil
+	c.status.Store(&st)
 	return nil
 }
 
-// ManagesIPv6 reports whether v6 rules are being pushed.
-func (c *Controller) ManagesIPv6() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.v6 != nil
-}
-
 // Apply converges the filter to s: the full ordered build when the firewall
-// is enabled, a flush when it is not.
+// is enabled, a flush when it is not. It is strict: a rule the host refuses
+// fails it, the other rules are not touched, and the error names the rule —
+// unless the rule was left out before and s has it the same still, which is
+// left out again and fails nothing. Putting the host back on the setting it
+// was on (platform.Restoring) is lenient: see the package comment.
 func (c *Controller) Apply(ctx context.Context, s *config.Setting) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.apply(ctx, s)
+	return c.apply(ctx, s, platform.IsRestoring(ctx))
 }
 
-func (c *Controller) apply(ctx context.Context, s *config.Setting) error {
+func (c *Controller) apply(ctx context.Context, s *config.Setting, lenient bool) error {
 	if s.Firewall.Enabled {
 		c.warnDnatOverInput(s)
 	}
@@ -209,44 +248,71 @@ func (c *Controller) apply(ctx context.Context, s *config.Setting) error {
 	for _, f := range c.families() {
 		var err error
 		if s.Firewall.Enabled {
-			err = c.build(ctx, f, s)
+			err = c.build(ctx, f, s, lenient)
 		} else {
-			err = c.flush(ctx, f)
+			err = c.turnOff(ctx, f)
 		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", f.name, err))
 		}
 	}
-	c.lastFailed.Store(len(errs) > 0)
+	left := c.missingRules()
 	c.applied = ""
-	if len(errs) == 0 {
+	if len(errs) == 0 && len(left) == 0 {
 		c.applied = c.rendered(s)
+	}
+	failed := errs
+	var skipped *SkippedError
+	if len(left) > 0 {
+		skipped = &SkippedError{Rules: left}
+		failed = append(failed[:len(failed):len(failed)], skipped)
+	}
+	c.publish(s.Firewall.Enabled, errors.Join(failed...))
+	switch {
+	case lenient:
+		// The whole of it, as the type says: what was left out and what
+		// failed, or the one alone.
+		if len(errs) == 0 {
+			if skipped != nil {
+				return skipped
+			}
+			return nil
+		}
+		return errors.Join(failed...)
+	case len(errs) == 0 && skipped != nil:
+		log.Warn().Err(skipped).Msg("fwctl: applied; these rules were left out before the change and the host still refuses them")
 	}
 	return errors.Join(errs...)
 }
 
-// Reconcile is Apply, after the warnings worth a line at startup. There is
-// nothing for a diff to save here: the chains are replaced atomically, every
-// other step is a no-op when already in place, and no service is restarted.
-// A full rebuild at startup also repairs drift a diff could miss, such as
-// someone adding a rule to SYSTEMCORE by hand.
+// Reconcile is the lenient Apply, after the warnings worth a line at
+// startup: there is no setting to put back when a rule does not go in, so
+// the ones that do go in must. There is nothing for a diff to save here: the
+// chains are replaced atomically, every other step is a no-op when already in
+// place, and no service is restarted. A full rebuild at startup also repairs
+// drift a diff could miss, such as someone adding a rule to SYSTEMCORE by
+// hand.
 func (c *Controller) Reconcile(ctx context.Context, s *config.Setting) error {
 	c.warnStartup(s)
-	return c.Apply(ctx, s)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.apply(ctx, s, true)
 }
 
-// Refresh applies s when what it renders differs from what the last Apply
-// put in place, or that Apply failed. It is for changes to the rest of the
-// setting the rules depend on — interfaces named by a prefix, the bridges,
-// rules dropped with an interface — and costs nothing when they do not
-// change the filter.
+// Refresh is the lenient Apply when what it renders differs from what the
+// last one put in place, or the last one left something out. It is for
+// changes to the rest of the setting the rules depend on — interfaces named
+// by a prefix, the bridges, rules dropped with an interface — and costs
+// nothing when they do not change the filter. It does not refuse the change
+// it follows, so a rule the host refuses must not keep the rest from
+// following.
 func (c *Controller) Refresh(ctx context.Context, s *config.Setting) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.applied != "" && c.applied == c.rendered(s) {
 		return nil
 	}
-	return c.apply(ctx, s)
+	return c.apply(ctx, s, true)
 }
 
 // rendered is everything Apply would put in place for s, as one string.
@@ -256,8 +322,11 @@ func (c *Controller) rendered(s *config.Setting) string {
 	}
 	var b strings.Builder
 	for _, f := range c.families() {
-		nat, _ := c.natPayload(f, s)
-		b.WriteString(f.name + "\n" + c.inputPayload(f, s) + c.forwardPayload(f, s) + nat)
+		b.WriteString(f.name + "\n" + c.inputSection(f, s).payload(nil) +
+			c.forwardSection(f, s).payload(nil))
+		if nat := c.natSection(f, s); len(nat.entries) > 0 {
+			b.WriteString(nat.payload(nil))
+		}
 	}
 	return b.String()
 }
@@ -271,16 +340,33 @@ func (c *Controller) families() []family {
 
 // build runs the steps for one family. Each step returns on failure, so the
 // policy step is reached only when the chain it locks behind is complete.
-func (c *Controller) build(ctx context.Context, f family, s *config.Setting) error {
+//
+// The family's filter is in place once the chains are built and the policies
+// set; a later step failing changes nothing about that, and neither does one
+// failing before it when they were in place already. What a failure leaves is
+// therefore looked up on the host.
+func (c *Controller) build(ctx context.Context, f family, s *config.Setting, lenient bool) error {
+	if err := c.buildFilter(ctx, f, s, lenient); err != nil {
+		c.placed[f.name] = c.observe(ctx, f)
+		return err
+	}
+	c.placed[f.name] = inPlace
+	if err := c.buildNat(ctx, f, s, lenient); err != nil {
+		return err
+	}
+	log.Info().Str("family", f.name).Int("skipped", len(c.missingOf(f.name))).Msg("fwctl: firewall applied")
+	return nil
+}
+
+func (c *Controller) buildFilter(ctx context.Context, f family, s *config.Setting, lenient bool) error {
 	if err := c.ensureBase(ctx, f); err != nil {
 		return err
 	}
 	if err := c.ensureChain(ctx, f, "filter", chain, "INPUT"); err != nil {
 		return err
 	}
-	payload := c.inputPayload(f, s)
-	if _, err := c.run.Run(ctx, []byte(payload), f.restore, "--noflush", "--table=filter"); err != nil {
-		return fmt.Errorf("rebuild %s chain%s: %w", chain, sctpHint(payload), err)
+	if err := c.fill(ctx, f, c.inputSection(f, s), lenient); err != nil {
+		return err
 	}
 	if err := c.setPolicies(ctx, f, "DROP", "DROP", "ACCEPT"); err != nil {
 		return err
@@ -288,27 +374,173 @@ func (c *Controller) build(ctx context.Context, f family, s *config.Setting) err
 	if err := c.ensureChain(ctx, f, "filter", forwardChain, "FORWARD"); err != nil {
 		return err
 	}
-	forward := c.forwardPayload(f, s)
-	if _, err := c.run.Run(ctx, []byte(forward), f.restore, "--noflush", "--table=filter"); err != nil {
-		return fmt.Errorf("rebuild %s chain%s: %w", forwardChain, sctpHint(forward), err)
-	}
-	nat, any := c.natPayload(f, s)
-	if !any {
+	return c.fill(ctx, f, c.forwardSection(f, s), lenient)
+}
+
+// buildNat rebuilds the nat chains, or removes them when no rule is enabled.
+// They protect nothing, so in a lenient build their failing leaves out their
+// rules, one and all, and nothing else; in a strict one, the rules that were
+// left out before stay left out.
+func (c *Controller) buildNat(ctx context.Context, f family, s *config.Setting, lenient bool) error {
+	sec := c.natSection(f, s)
+	if len(sec.entries) == 0 {
 		c.natDown(ctx, f)
-	} else {
-		if err := c.ensureChain(ctx, f, "nat", dnatChain, "PREROUTING"); err != nil {
-			return err
+		c.setMissing(f, sec, nil)
+		return nil
+	}
+	err := c.ensureChain(ctx, f, "nat", dnatChain, "PREROUTING")
+	if err == nil {
+		err = c.ensureChain(ctx, f, "nat", snatChain, "POSTROUTING")
+	}
+	if err == nil {
+		if err = c.fill(ctx, f, sec, lenient); err == nil {
+			return nil
 		}
-		if err := c.ensureChain(ctx, f, "nat", snatChain, "POSTROUTING"); err != nil {
+		if !lenient {
 			return err
-		}
-		if _, err := c.run.Run(ctx, []byte(nat), f.restore, "--noflush", "--table=nat"); err != nil {
-			return fmt.Errorf("rebuild %s and %s chains: %w", dnatChain, snatChain, err)
 		}
 	}
-	log.Info().Str("family", f.name).Int("payload_bytes", len(payload)+len(forward)).Bool("nat", any).
-		Msg("fwctl: firewall applied")
+	// None of them can be there.
+	refused := map[int]string{}
+	for i := range sec.entries {
+		refused[i] = oneLine(err.Error())
+	}
+	if !lenient {
+		if fresh := c.newlyRefused(f, sec, refused); len(fresh) > 0 {
+			return fmt.Errorf("rebuild %s: %s", sec.chainNames(), strings.Join(fresh, "; "))
+		}
+	}
+	c.setMissing(f, sec, c.refusedRules(f, sec, refused))
 	return nil
+}
+
+// fill replaces the contents of sec's chains. When the host refuses them, the
+// entries it refuses alone are found. A lenient fill replaces the chains with
+// the rest, and what it left out is what the section is missing. A strict one
+// does the same when every entry refused was missing before, the same as it
+// is now, and otherwise returns an error that names the new ones and leaves
+// the chains as they were.
+func (c *Controller) fill(ctx context.Context, f family, sec section, lenient bool) error {
+	err := c.restore(ctx, f, sec.table, sec.payload(nil))
+	if err == nil {
+		c.setMissing(f, sec, nil)
+		return nil
+	}
+	rebuild := func(err error) error { return fmt.Errorf("rebuild %s: %w", sec.chainNames(), err) }
+	refused, broken := c.diagnose(ctx, f, sec, err)
+	switch {
+	case broken != nil:
+		return rebuild(broken)
+	case len(refused) == 0 && !lenient:
+		return fmt.Errorf("rebuild %s%s: %w", sec.chainNames(), sctpHint(sec.payload(nil)), err)
+	case !lenient:
+		if fresh := c.newlyRefused(f, sec, refused); len(fresh) > 0 {
+			return rebuild(errors.New(strings.Join(fresh, "; ")))
+		}
+	}
+	skip := map[int]bool{}
+	for i := range refused {
+		skip[i] = true
+	}
+	if err := c.restore(ctx, f, sec.table, sec.payload(skip)); err != nil {
+		return rebuild(err)
+	}
+	c.setMissing(f, sec, c.refusedRules(f, sec, refused))
+	return nil
+}
+
+// newlyRefused says, a line each, which of sec's refused entries the last
+// apply did not leave out of the same section as they are now: those a strict
+// change is refused over.
+func (c *Controller) newlyRefused(f family, sec section, refused map[int]string) []string {
+	var out []string
+	for i, e := range sec.entries {
+		reason, ok := refused[i]
+		if !ok || slices.ContainsFunc(c.skipped[f.name][sec.name], func(m missing) bool { return m.is(e) }) {
+			continue
+		}
+		out = append(out, fmt.Sprintf("firewall.%s.%s is refused: %s", e.kind, e.name, reason))
+	}
+	return out
+}
+
+// refusedRules is sec's refused entries as rules that are missing.
+func (c *Controller) refusedRules(f family, sec section, refused map[int]string) []missing {
+	var out []missing
+	for i, e := range sec.entries {
+		if reason, ok := refused[i]; ok {
+			out = append(out, missing{Skipped: Skipped{Kind: e.kind, Name: e.name, Family: f.name, Reason: reason}, lines: e.lines})
+		}
+	}
+	return out
+}
+
+func (c *Controller) restore(ctx context.Context, f family, tbl, payload string) error {
+	_, err := c.run.Run(ctx, []byte(payload), f.restore, "--noflush", "--table="+tbl)
+	return err
+}
+
+// diagnose finds which of sec's entries the host refuses on their own, by
+// putting each alone in a chain nothing jumps to; what it finds, by index,
+// is why. broken is set instead when a plain rule, which needs no module, is
+// refused there too: no rule of the setting is to blame then. It finds
+// neither when the restore failed for another reason — it was cut off by its
+// deadline, which the next would be too.
+func (c *Controller) diagnose(ctx context.Context, f family, sec section, failed error) (refused map[int]string, broken error) {
+	if len(sec.entries) == 0 || errors.Is(failed, context.DeadlineExceeded) || ctx.Err() != nil {
+		return nil, nil
+	}
+	try := func(e ...entry) section { return section{table: sec.table, chains: []string{tryChain}, entries: e} }
+	plain := entry{chain: tryChain, lines: []string{"-j ACCEPT"}}
+	if err := c.restore(ctx, f, sec.table, try(plain).payload(nil)); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("%s installs no rule at all, not even a plain one: %s", path.Base(f.restore), reason(err))
+	}
+	refused = map[int]string{}
+	for i, e := range sec.entries {
+		payload := try(entry{chain: tryChain, lines: e.lines}).payload(nil)
+		if err := c.restore(ctx, f, sec.table, payload); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				break
+			}
+			// What iptables says of the try is about the rule, not the chain.
+			refused[i] = strings.ReplaceAll(reason(err), tryChain, e.chain) + sctpHint(payload)
+		}
+	}
+	c.dropChain(ctx, f, sec.table, tryChain)
+	return refused, nil
+}
+
+// reason is err as short as a rule's reason can be: what the command wrote to
+// stderr, when it wrote anything, in one line.
+func reason(err error) string {
+	var cmd *platform.CmdError
+	if errors.As(err, &cmd) && strings.TrimSpace(cmd.Stderr) != "" {
+		return oneLine(cmd.Stderr)
+	}
+	return oneLine(err.Error())
+}
+
+func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+// observe reports whether f's filter is in place on the host: INPUT's and
+// FORWARD's policies are DROP and jump to this package's chains. When the
+// host cannot be asked, what was last known stands, which is nothing in a
+// daemon that has just started.
+func (c *Controller) observe(ctx context.Context, f family) placement {
+	for _, w := range []struct{ from, jump string }{{"INPUT", chain}, {"FORWARD", forwardChain}} {
+		out, err := c.run.Run(ctx, nil, f.iptables, "-S", w.from)
+		if err != nil {
+			return c.placed[f.name]
+		}
+		lines := strings.Split(string(out), "\n")
+		if !slices.Contains(lines, "-P "+w.from+" DROP") || !slices.Contains(lines, "-A "+w.from+" -j "+w.jump) {
+			return notInPlace
+		}
+	}
+	return inPlace
 }
 
 // sctpHint names what a restore with sctp rules needs, for its error: the
@@ -411,6 +643,17 @@ func (c *Controller) setPolicies(ctx context.Context, f family, in, fwd, out str
 			return fmt.Errorf("set %s policy %s: %w", p.chain, p.policy, err)
 		}
 	}
+	return nil
+}
+
+// turnOff flushes one family, and keeps what is known of it.
+func (c *Controller) turnOff(ctx context.Context, f family) error {
+	if err := c.flush(ctx, f); err != nil {
+		c.placed[f.name] = c.observe(ctx, f)
+		return err
+	}
+	c.placed[f.name] = notInPlace
+	delete(c.skipped, f.name)
 	return nil
 }
 

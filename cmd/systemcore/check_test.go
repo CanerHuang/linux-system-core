@@ -328,3 +328,25 @@ func TestCheckStateDirIsAProblem(t *testing.T) {
 		t.Errorf("exit %d:\n%s", code, strings.Join(lines, "\n"))
 	}
 }
+
+// TestCheckIptablesRestore: a restore tool that does not run stops a start as
+// iptables itself does; the IPv6 one is a note.
+func TestCheckIptablesRestore(t *testing.T) {
+	missing := func(key string) func(string) string {
+		return func(s string) string {
+			return regexp.MustCompile(`(?m)^`+key+`\s*=.*$`).ReplaceAllString(s, key+` = "/nonexistent/`+key+`"`)
+		}
+	}
+	none := filepath.Join(t.TempDir(), "none.toml")
+	v4, v6 := checkParams(t, missing("iptables_restore")), checkParams(t, missing("ip6tables_restore"))
+	t.Chdir("../..")
+	lines, code := check(t, v4, none)
+	if code != 1 || !strings.HasPrefix(lines[0], `host: firewall.iptables_restore "/nonexistent/iptables_restore": probe iptables-restore:`) {
+		t.Errorf("exit %d:\n%s", code, strings.Join(lines, "\n"))
+	}
+	lines, code = check(t, v6, none)
+	if code != 0 || !strings.Contains(strings.Join(lines, "\n"),
+		`note firewall.ip6tables_restore "/nonexistent/ip6tables_restore" does not run: IPv6 is not firewalled`) {
+		t.Errorf("exit %d:\n%s", code, strings.Join(lines, "\n"))
+	}
+}

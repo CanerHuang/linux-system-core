@@ -144,9 +144,9 @@ func checkHost(ctx context.Context, p *config.Params, nl *platform.Netlink, nlEr
 	run := platform.ExecRunner{Timeout: p.System.Cmd.Timeout.AsDuration()}
 	fw := fwctl.New(p, run)
 	if err := fw.Probe(ctx); err != nil {
-		problems = append(problems, fmt.Sprintf("host: firewall.iptables %q: %v", p.Firewall.IPTables, err))
-	} else if p.Firewall.IPv6Managed() && !fw.ManagesIPv6() {
-		notes = append(notes, fmt.Sprintf("firewall.ip6tables %q does not run: IPv6 is not firewalled", p.Firewall.IP6Tables))
+		problems = append(problems, fmt.Sprintf("host: %v", err))
+	} else if tool := fw.Unusable(); tool != "" {
+		notes = append(notes, tool+" does not run: IPv6 is not firewalled")
 	}
 
 	if nlErr != nil {

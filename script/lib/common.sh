@@ -19,8 +19,11 @@ BACKUP_ROOT="${SYSTEMCORE_BACKUP_ROOT:-/root/backup}"
 UNIT_FILE="${UNIT_DIR}/${UNIT}"
 LOGROTATE_FILE="${LOGROTATE_DIR}/${NAME}"
 # How long wait_healthy waits, and for how many seconds in a row the daemon
-# must be running under the same pid to count as up. The tests shorten them.
-HEALTH_WAIT="${SYSTEMCORE_HEALTH_WAIT:-30}"
+# must be running under the same pid to count as up. The daemon says it is
+# ready at the latest 60 seconds after its start, so a start that is slow but
+# goes well is never taken for one that does not come up. The tests shorten
+# them.
+HEALTH_WAIT="${SYSTEMCORE_HEALTH_WAIT:-75}"
 HEALTH_STEADY="${SYSTEMCORE_HEALTH_STEADY:-5}"
 ASSUME_YES=0
 
@@ -317,16 +320,53 @@ unix_socket() {
 # ask on).
 CONVERGE=""
 
+# NOT_UP is why bring_up failed, for the message: what the daemon did.
+# shellcheck disable=SC2034 # the scripts'
+NOT_UP=""
+
+# HEALTH_RESTARTS is how many times systemd may have started the daemon again
+# before wait_healthy takes it for one that keeps exiting. A start that fails
+# comes 10 seconds after the last, so it is told apart from a slow one long
+# before HEALTH_WAIT.
+HEALTH_RESTARTS=2
+
+# restarts prints how many times systemd started the unit again by itself
+# since the last start asked for; 0 when it cannot tell.
+restarts() {
+    local n
+    n="$(systemctl show -p NRestarts --value "${UNIT}" 2>/dev/null || true)"
+    printf '%s\n' "${n:-0}"
+}
+
+# start_service_unit asks systemd to $1 (start or restart) the unit, and does
+# not wait for it: the daemon is ready when it has set the network up, and
+# wait_healthy waits for that with a limit of its own. It fails when systemd
+# does not take the job.
+start_service_unit() {
+    systemctl --no-block "$1" "${UNIT}"
+}
+
 # wait_healthy waits up to HEALTH_WAIT seconds for the daemon to be up: the
-# unit active under the same pid for HEALTH_STEADY seconds in a row — a
-# start that fails is restarted by systemd, under a new pid — and, when the
-# params file has a unix socket, answering on it. It fails when the daemon is
-# not up in time.
+# unit active — which it is once the daemon said it is ready — under the same
+# pid for HEALTH_STEADY seconds in a row, and, when the params file has a
+# unix socket, answering on it. It fails, with why in NOT_UP, when the daemon
+# is not up in time, and when it keeps exiting: systemd starts it again under
+# a new pid, more than HEALTH_RESTARTS times.
 wait_healthy() {
-    local i pid last="" steady=0 socket
+    local i pid last="" steady=0 socket now base=""
     socket="$(unix_socket)"
     CONVERGE=""
+    # shellcheck disable=SC2034 # the scripts'
+    NOT_UP="did not come up within ${HEALTH_WAIT} seconds"
     for ((i = 1; i <= HEALTH_WAIT; i++)); do
+        # systemd may start the count from zero with the start.
+        now="$(restarts)"
+        if [ -z "${base}" ] || [ "${now}" -lt "${base}" ]; then base="${now}"; fi
+        if [ $((now - base)) -ge "${HEALTH_RESTARTS}" ]; then
+            # shellcheck disable=SC2034 # the scripts'
+            NOT_UP="keeps exiting (systemd has started it again $((now - base)) times)"
+            return 1
+        fi
         pid="$(systemctl show -p MainPID --value "${UNIT}" 2>/dev/null || true)"
         if systemctl is-active --quiet "${UNIT}" && [ -n "${pid}" ] && [ "${pid}" != 0 ] && [ "${pid}" = "${last}" ]; then
             steady=$((steady + 1))
@@ -350,6 +390,18 @@ wait_healthy() {
         sleep 1
     done
     return 1
+}
+
+# bring_up asks systemd to $1 (start or restart) the unit and waits for it to
+# be up. It fails, with why in NOT_UP, when it is not — the job refused by
+# systemd as well as a daemon that does not come up.
+bring_up() {
+    if ! start_service_unit "$1"; then
+        # shellcheck disable=SC2034 # the scripts'
+        NOT_UP="could not be started: systemd did not take the job"
+        return 1
+    fi
+    wait_healthy
 }
 
 # show_failure prints what the daemon logged from byte $1 on, and what

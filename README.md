@@ -34,20 +34,27 @@ apt install systemd iptables tzdata openssh-server snmpd systemd-timesyncd
 - **主備路由**：同一個目的地的多條路由用 `metric` 排先後，只決定優先順序。主線的介面被停用時會改走備援；主線只是拔線時，要 `[network.kernel]` 的 `ignore_routes_with_linkdown = 1` 才會改走備援；上游不通時核心仍然往主線送，systemCore 不做線路偵測。
 - **核心的網路參數（`/proc/sys/net`）**：分兩類。唯讀檔 `[network.kernel]` 的四項（`ipv6_forwarding`、`rp_filter`、`ignore_routes_with_linkdown`、`keep_addr_on_down`）改變的是整台設備的功能，一台一個值，由出廠的人決定；setting 介面條目上的三項（`ip_forward`、`accept_ra`、`disable_ipv6`）是每張介面各自的，使用者可以經 gRPC 的 `NetworkInterfaceKernelSet` 改。值就是核心的數字。
   - 每一項都是不寫就不碰，維持發行版與映像檔給的值（例如 `rp_filter` 在 Ubuntu 是 2、在 Debian 是 0）。把某一項拿掉不會把值改回去，重開機才回到系統的值。出廠的兩個檔都不寫，升級後行為不變。
-  - `ipv6_forwarding` 只寫 `all`（IPv6 轉送核心只有整機一個開關）；其餘三項寫到 `all`、`default` 與機器上每一個裝置，包含別的程式的（`docker0`、veth 等），之後新建的裝置從 `default` 繼承。寫入時機是啟動時、每次改設定時，以及介面重新出現時；不持續監看，別的程式事後改掉的要等下一次寫入。
-  - IPv4 轉送看的是封包進來的那張介面，要讓 LAN 與 WAN 互通，兩張的 `ip_forward` 都要開。要開的轉送在防火牆步驟之後才寫，防火牆啟用而最近一次更新失敗時先不開（記 ERROR），等防火牆更新成功才開；防火牆啟用時 FORWARD 的政策是 DROP，只開轉送不會讓封包通過，還要有放行規則。
+  - `ipv6_forwarding` 只寫 `all`（IPv6 轉送核心只有整機一個開關）；其餘三項寫到 `all`、`default` 與機器上每一個裝置，包含別的程式的（`docker0`、veth 等），之後新建的裝置從 `default` 繼承。寫入時機是啟動時、每次改設定時，以及介面重新出現時；`ipv6_forwarding = 1` 例外：setting 的防火牆開著、而 IPv6 的過濾不在位時不寫，原值是什麼就維持什麼（已經是 1 的不會關掉），等在位再寫，其餘照上面的時機；寫 0 一律最先寫。防火牆關閉，或 IPv6 不由防火牆管（`ip6tables` 的路徑沒寫或不能用）時照設定寫。不持續監看，別的程式事後改掉的要等下一次寫入。
+  - IPv4 轉送看的是封包進來的那張介面，要讓 LAN 與 WAN 互通，兩張的 `ip_forward` 都要開。要開的轉送在防火牆步驟之後才寫，防火牆啟用而 IPv4 的過濾不在位（見「防火牆套用失敗時」）時先不開（記 ERROR），等在位才開；防火牆啟用時 FORWARD 的政策是 DROP，只開轉送不會讓封包通過，還要有放行規則。
   - docker 啟動時會把整機的 IPv4 轉送打開（`net.ipv4.ip_forward = 1` 會把每張介面的 `forwarding` 都設成 1），介面上寫的 `ip_forward = 0` 會被蓋掉，直到下一次收斂（改設定、介面重新出現或 daemon 重啟）。
 - **防火牆的轉送與位址轉換**：防火牆啟用時 FORWARD 的政策是 DROP。要讓這台機器轉送流量（當閘道、跑 tunnel），在 setting 加規則：`[firewall.forward.<名稱>]` 放行轉送（只寫發起連線的方向，回程與相關的 ICMP 錯誤自動放行；只有放行，沒有拒絕）、`[firewall.dnat.<名稱>]` 埠轉送（只對打到這台機器自己位址的連線生效，被轉送的連線自動放行）、`[firewall.snat.<名稱>]` 出口位址轉換（不寫 `to` 就用出口介面當下的位址）。三種都可以經 gRPC 新增、修改、刪除；唯讀檔的 `[firewall.forward]` / `[firewall.dnat]` / `[firewall.snat]` 放數量上限、control，以及可以用的介面或對外埠。
   - 規則只決定准不准過、位址怎麼換；封包要被轉送，進來的介面還要 `ip_forward = 1`（見上一條）。
   - systemCore 的鏈（filter 表的 `SYSTEMCORE`、`SYSTEMCORE-FORWARD`，nat 表的 `SYSTEMCORE-DNAT`、`SYSTEMCORE-SNAT`）的跳躍都接在既有規則後面，docker 自己的鏈與規則不動，照樣先生效。docker 會載入 br_netfilter，讓 bridge 內部的封包也經過 FORWARD；systemCore 對 setting 裡每個 bridge 自動放行它的內部流量。
   - 沒有啟用的 dnat / snat 規則時不碰 nat 表。總開關關掉時三種規則一起拿掉，位址轉換也停。
   - 這一版不做：拒絕規則與規則順序、從內網用外部位址連回內部主機（hairpin）、連線數或速率限制、記錄封包、tcp / udp / sctp / icmp 以外的協定、sctp 的埠轉送。
+- **防火牆套用失敗時**：
+  - 開機時（還有變更失敗後退回舊設定、網路變更帶動的更新時），有規則裝不上就略過那幾條，其餘照裝，INPUT 與 FORWARD 的政策照樣是 DROP：被略過的規則等於那個埠沒開（或那條轉送、位址轉換沒生效），不會全開。略過以一筆設定為單位（一個 `[firewall.input.<名稱>]`、一筆 forward、dnat、snat），IPv4 與 IPv6 分開算。log 有 ERROR 指出是哪幾條與原因，`systemcorectl firewall` 列出沒裝上的規則，收斂狀態是失敗。
+  - 經 API 的變更（防火牆的各個 RPC、匯入、重置）只擋**這次變更新造成的失敗**：變更之前就已經被略過、內容沒有變的規則（同一個種類、名稱、位址家族，產生的 iptables 內容相同）照樣略過，其餘照裝，變更成功；被拒絕的規則裡只要有一條是新加的、這次改過的，或原本裝得上的，就整個拒絕並退回舊設定，訊息指出是哪幾條（種類、名稱、位址家族）與原因。所以開機時被略過的規則可以一條一條停用、刪除或改別的規則，匯出再匯入同一份設定也會成功；新加一條裝不上的規則、或把被略過的規則改成另一個仍然裝不上的內容，會被拒絕。變更成功但還有規則沒裝上時，RPC 回 OK，狀態是部分規則沒裝、清單照列，log 記一行；單一項目的變更不動收斂狀態，匯入、重置成功但還有規則沒裝上時收斂狀態是失敗。防火牆關閉時沒有「已經被略過」的規則，重新打開時裝不上的規則會讓打開失敗。
+  - 基本的東西（基本規則、鏈、政策）裝不上時不改政策，維持原狀，`systemcorectl firewall` 照主機上的實際結果顯示：原本的過濾（DROP 政策與鏈）還在就顯示在位、並帶最後一次的錯誤訊息（最後一次套用沒有做完，沒做到的鏈維持原本的內容）；確實沒有過濾（政策不是 DROP 或鏈沒接上）才顯示沒有保護；問不到主機、daemon 之前也沒有判斷過時顯示不能確認，轉送不開。iptables-restore 連最基本的規則都裝不上時也是這樣處理：不換正在用的鏈，不指名個別規則。這通常是 iptables 本身或核心有問題。啟動前與 `systemcore -check` 會檢查 `iptables` 與 `iptables-restore` 能不能執行，不能就拒絕啟動；`ip6tables` 或 `ip6tables-restore` 不能執行時，IPv6 不納管並記 WARN。
+  - 「在位」指政策是 DROP、鏈也建好，有規則被略過仍然算在位；轉送（IPv4 的 `ip_forward` 與 `ipv6_forwarding = 1`）在防火牆開著時要等在位才開。
+  - 開機時介面步驟失敗（例如一個 vlan / bridge 建不起來）不會中止後面的步驟：其他介面、路由、防火牆、DNS、主機名稱、時區與服務都照做，收斂狀態是失敗。匯入與重置維持中止並退回舊設定。
 - **sctp**：input 與 forward 規則的 `protocol` 可以寫 `sctp`，用法跟 tcp / udp 一樣（`port` 或 `ports`、`interfaces`、`sources`）。例如 5G 核心網路的基地台連 AMF 的 N2：唯讀檔 `[firewall.input.ngap]` 寫 `protocol = "sctp"`、`port = 38412`，setting 再用 `interfaces` 與 `sources` 限制在 N2 的介面與基地台的網段。
-  - 核心需要 `xt_sctp` 模組，iptables 會自己載入；Debian 12 與 Ubuntu 22.04 / 24.04 的核心都有，連線追蹤的 sctp 支援內建在 nf_conntrack。核心沒有這個模組時防火牆套用失敗，錯誤訊息會指出需要 `xt_sctp`。
+  - 核心需要 `xt_sctp` 模組，iptables 會自己載入；Debian 12 與 Ubuntu 22.04 / 24.04 的核心都有，連線追蹤的 sctp 支援內建在 nf_conntrack。核心沒有這個模組時這條規則裝不上：開機時略過它（見「防火牆套用失敗時」），經 API 新加一條會被拒絕，訊息會指出需要 `xt_sctp`。
   - 對端有多個位址（SCTP multi-homing）時，把它的每一個位址都寫進 `sources`。只寫主要位址時平常也連得上，另一條路徑也會被確認可用；但主要路徑斷掉、改走另一個位址的那一刻，從那個位址來的前幾個封包會被擋掉，中斷會比較久，剩下的這條路徑也可能被對方判定成不穩定。
   - dnat 不支援 sctp：SCTP 把位址寫在封包內容裡，位址轉換改不到，對端有多個位址時會壞。snat 不分協定，規則的寫法不變。
 - **本機開放埠依介面限制與埠範圍**：`[firewall.input.<名稱>]` 的 `interfaces` 是這個埠最多能開在哪些介面，setting 的 `interfaces` 是實際開在哪（空 = 允許的全部）；被 input 規則寫到的介面不能刪。唯讀檔也可以用 `ports` 給一個範圍取代固定的 `port`，實際的埠由 setting 的 `port`（與選填的 `port_end`）在範圍內選。
 - **不需要的東西**：網路設定直接走 netlink，不用 `iproute2` 的 `ip` 指令，也不需要 `dhclient`。NetworkManager、`networking.service`（ifupdown）、`systemd-networkd` 不是依賴；它們若存在，systemCore 接管網路時會停用或 mask，還給系統時復原。
+- **介面與裝置名稱不能用 `all`、`default`**：它們是核心 `/proc/sys/net/ipv*/conf/` 底下的目錄名，核心不接受同名的裝置。填介面名稱的地方（網卡的替代名稱與 `device`、vlan / bridge 的名稱、規則引用的介面、唯讀檔的介面清單）都擋，載入設定、`-check`、gRPC 都回錯；`all*`、`default*` 這種前綴不受影響。
 - **unit 名稱要寫正式名稱**：`[service.*].unit` 不接受別名（例如 Debian 12 上 `ntp.service` 是 `ntpsec.service` 的別名、`sshd.service` 是 `ssh.service` 的別名）。別名的連結只在 unit enabled 時存在，disable 後就找不到。
 
 ## 命令列工具 systemcorectl
@@ -72,10 +79,28 @@ systemcorectl --json route           # 原始的 API 回應
 
 ## gRPC 的維運
 
-- **health**：兩個 listener 都有標準的 gRPC health 服務，狀態一致。整體（服務名 `""`）在 API 起來後就是 SERVING，表示可以連上來修；`systemcore.converge` 是機器是否在設定上：開機收斂每一步都成功為 SERVING，任何一步失敗為 NOT_SERVING，之後整份重新收斂（ConfigImport、ConfigResetToDefault）成功改回 SERVING，單一項目的 Set 不改它，變更失敗而退回舊設定也失敗時設成 NOT_SERVING。監控要看機器有沒有照設定跑就查 `systemcore.converge`；負載平衡或存活檢查用整體的，收斂失敗不會把唯一能修它的 API 擋掉。daemon 開始關閉時兩個都變 NOT_SERVING。
+- **health**：兩個 listener 都有標準的 gRPC health 服務，狀態一致。整體（服務名 `""`）在 API 起來後就是 SERVING，表示可以連上來修；`systemcore.converge` 是機器是否在設定上：開機收斂每一步都成功為 SERVING，任何一步失敗為 NOT_SERVING，之後整份重新收斂（ConfigImport、ConfigResetToDefault）成功改回 SERVING（還有防火牆規則沒裝上時是 NOT_SERVING，見「防火牆套用失敗時」），單一項目的 Set 不改它，變更失敗而退回舊設定也失敗時設成 NOT_SERVING。監控要看機器有沒有照設定跑就查 `systemcore.converge`；負載平衡或存活檢查用整體的，收斂失敗不會把唯一能修它的 API 擋掉。daemon 開始關閉時兩個都變 NOT_SERVING。
 - **reflection**：`[server.grpc].reflection = true` 開啟 server reflection，grpcurl 不帶 proto 就能列出與呼叫整個 API。出廠關閉；它揭露整個 API 介面，TCP 是 plaintext 時不要開。
 - **憑證輪替不用重啟**：每次 TLS 握手前檢查 cert、key、client_ca 有沒有換（stat，跟著符號連結走，ACME 換連結也算），有就重讀。cert 與 key 換到一半讀不進來時沿用舊的並記一行 ERROR，兩個都換好後的第一個握手就用新的；mtls 換了 client_ca，舊 CA 簽的用戶端憑證從下一個握手起被拒。
 - **首筆監控**：啟動後約 0.2 秒就有第一筆資源快照，MonitorResource 不必等一整個 `cpu_sample_interval`。
+
+## 開機順序
+
+systemCore 的 unit 是 `Type=notify`，daemon 在**服務以外的步驟都做完**（核心參數、介面、路由、防火牆、轉送、DNS、主機名稱、時區）、開始啟動服務之前，通知 systemd 就緒。unit 排在 `network.target` 與 `network-online.target` 之前，所以排在這兩個 target 後面的服務，要等 systemCore 就緒才啟動，那時看到的位址、路由、防火牆政策、`resolv.conf` 與主機名稱都已經是設定的樣子。
+
+- **產品的服務要等網路設好**：在自己的 unit 寫
+
+  ```ini
+  [Unit]
+  Wants=network-online.target
+  After=network-online.target
+  ```
+
+  排在 `network.target` 後面的服務（sshd 等多數服務）同樣會等 systemCore 就緒。
+- **步驟失敗也照樣就緒**：失敗由收斂狀態回報（`systemctl status` 與 `systemcorectl status` 的 `converged no`），不會把後面的服務一起拖住。啟動前就拒絕啟動（例如 `iptables` 不能執行、接管失敗）時程式結束，systemd 記為啟動失敗，排在後面的服務照樣啟動。
+- **就緒最晚在啟動後 60 秒**：到了還沒做完也照樣通知就緒並記 WARN，`systemctl status` 寫出卡在哪一步；unit 的 `TimeoutStartSec` 是 90 秒。正常情況這些步驟幾秒內做完。
+- **看進度**：`systemctl status systemcore` 的 `Status:` 一行寫出做到哪一步，做完顯示成功或哪幾步失敗；`systemctl is-active systemcore` 在就緒前是 `activating`，就緒後是 `active`。gRPC 等整個收斂（含服務）做完才開始服務。
+- **systemCore 管的服務在就緒之後啟動**：它跟著 systemd 排定的啟動工作一起等（`systemctl start` 沒有用 `--no-block`）：不等待的話，還排在佇列裡的 unit 狀態是 inactive，和「沒啟動」分不出來。就緒不等服務步驟，所以和排在 `network-online.target` 後面的服務不會互相等。
 
 ## 安裝
 
@@ -100,7 +125,7 @@ systemcorectl --json route           # 原始的 API 回應
   3. 用 `systemcore -check` 檢查這份安裝，並印出 systemCore 會做什麼：接管哪些 unit、管哪些介面、介面上的位址與路由。
   4. 防斷線檢查（見下一點），然後確認。
   5. 安裝並 enable unit、啟動。
-  6. 最多等 30 秒確認健康：unit 是 active，而且連續幾秒都是同一個 pid（啟動失敗時 systemd 會每 10 秒重啟一次）；唯讀檔有 `unix_socket` 時，再用 systemcorectl 確認有回應。收斂狀態是 NOT_SERVING 時只警告並印出 log 裡的 ERR，不算失敗。
+  6. 最多等 75 秒確認健康：unit 是 active（daemon 通知 systemd 就緒之後才是，見「開機順序」），而且連續幾秒都是同一個 pid（啟動失敗時 systemd 會每 10 秒重啟一次，腳本看到一直重啟就提早判定失敗）；唯讀檔有 `unix_socket` 時，再用 systemcorectl 確認有回應。收斂狀態是 NOT_SERVING 時只警告並印出 log 裡的 ERR，不算失敗。
   中途停下的安裝可以再跑一次；已經裝好的（unit 檔在）不動，請改用 `update.sh`。`--no-start` 只安裝不啟動，下次開機才啟動。
 - **防斷線檢查**：啟動後，受管介面上不在 setting 裡的位址與路由都會被移除。從 SSH 執行時，腳本把 `SSH_CONNECTION` 交給 `systemcore -check -ssh-connection`，由程式判斷兩件事：連線用的本機位址會不會被移除，以及啟動後還有沒有路由回到連進來的位址。位址會被移除、或沒有路由回去時，腳本停下並說明，加 `--allow-disconnect` 才繼續。判斷不出來時（沒有 `SSH_CONNECTION`，例如從主控台執行，或經 `sudo` 執行而環境變數被清掉）不擋下，但會警告，並在確認的提示裡標出來。
 - **`systemcore -check`** 可以單獨用：`systemcore -check --config <唯讀檔> --setting <setting 檔> [-ssh-connection "$SSH_CONNECTION"]`，要在 `running/daemon/systemcore/` 底下執行，`template/` 的相對路徑才找得到。它不寫任何檔、不動主機；結束碼 0 表示 daemon 可以用這兩份檔啟動，1 表示有問題，一行一個問題。檢查的範圍是兩份檔的驗證，加上這台主機上會讓啟動直接失敗的條件：`iptables` 不能執行、有替代名稱的網卡不存在、TLS 憑證與金鑰載入不了、`state_dir` 不能寫。沒有問題時印出固定格式的摘要，格式見 `cmd/systemcore/check.go`，給腳本讀。
@@ -118,7 +143,7 @@ systemcorectl --json route           # 原始的 API 回應
   2. 把執行中的版本放進 `<prefix>/.prev.new/`：程式、`template/`、unit，以及唯讀檔與 setting 的副本。`--backup` 另外把唯讀檔與 setting 打包到指定目錄；沒有給時，副本只跟著保留的那一版，升級成功後在 `.prev/`，升級失敗就跟 `.prev.new/` 一起丟掉（部署的兩份檔本身照舊）。上一次升級中斷時留下的 `.prev.new/` 會先清掉。
   3. 複製新版，用新版的 `-check` 檢查現有的兩份檔。不通過就從 `.prev.new/` 搬回來，舊版從頭到尾沒有停過，並列出要改什麼。唯讀檔的格式在新版改了時，腳本不自動改寫，只擋下來，每一版的格式變動見下面的「升級注意」。
   4. 換 unit、重啟。重啟時管理連線會短暫中斷，daemon 也會重跑啟動收斂：已經符合設定的位址與路由不會被動到；防火牆的鏈會在一次交易裡整組重建，中間沒有空窗，但規則的計數器會歸零。
-  5. 最多等 30 秒確認健康（判斷方式同安裝），成功就印出新版啟動以來的 WARN / ERR 與收斂狀態，`.prev.new/` 也在這時換成 `.prev/`，保留到下一次升級。
+  5. 最多等 75 秒確認健康（判斷方式同安裝），成功就印出新版啟動以來的 WARN / ERR 與收斂狀態，`.prev.new/` 也在這時換成 `.prev/`，保留到下一次升級。
 - **升級失敗時 `.prev/` 不變**：新版的 `-check` 不通過、或起不來而自動回到舊版時，`.prev/` 維持這次升級之前的樣子，上一次升級留下的那一版照樣可以 `--rollback` 回去。
 - **升級後起不來**：自動回到舊版，也就是把程式、unit，以及升級前的 setting 副本放回去，重啟舊版並確認，再印出新版失敗時的 log。舊版也起不來時，`.prev.new/` 會留著，訊息會寫出它的位置。
 - **`--rollback`**：升級成功之後，想回到 `.prev/` 裡的那一版時用。先用舊版的 `-check` 檢查現在的兩份檔；不接受時，改用升級前的副本，並要先確認（升級後對設定做的修改會不見）。目前的版本會換進 `.prev/`，再跑一次 `--rollback` 就回到它。
@@ -153,6 +178,12 @@ systemcorectl --json route           # 原始的 API 回應
 - **本機開放埠的來源清單意思反過來了**：`[firewall.input.*]` 的 `sources` 空清單（或不寫）原本是「這個埠關閉」，現在是「不限來源」，IPv4 與 IPv6 都放行；全檔的來源清單都是這個意思。舊 setting 裡啟用而 `sources` 是空的 input 規則，升級後會對所有來源開放，啟動時每條記一行 WARN。要關一個埠就把那條規則停用（`enabled = false`）。出廠值每一條都明寫 `0.0.0.0/0`，不受影響。
 - **`FirewallRuleSet` 多了 `interfaces`**：跟 `sources` 一樣整份取代。沒帶這個欄位的舊呼叫端等於送空清單（允許的全部），會把使用者先前設的介面限制清掉。
 - **同一個目的地的多條路由要寫 metric**：setting 的 `[[route]]` 多了 `metric`。同一個 destination 有兩條以上而沒寫 metric（或 metric 相同）的舊 setting 會載入失敗，要先替每一條補上不同的 metric（數字小的優先）；只有一條的不用改。這種設定在舊版裡第二條本來就裝不進核心。
+- **`all`、`default` 不能當介面名稱**：setting 或唯讀檔用了這兩個名稱（例如 bridge 叫 `all`）的，新版會載入失敗，核心本來也建不出這種裝置。升級前先改名；`update.sh` 會先用新版的 `-check` 檢查，有這種設定時在換版之前就停下。
+- **`firewall on` 不等於有保護**：開機時有規則裝不上，新版會略過那幾條，其餘照裝。升級後用 `systemcorectl firewall` 或 `systemcorectl status` 看實際狀態與沒裝上的規則。
+- **設定檔的巢狀上限是 32 層**：一個 key（含表格標題）超過 32 段，或陣列與 inline table 疊超過 32 層，載入設定、`-check`、gRPC 都回錯，訊息帶行號；正常的設定不到 10 層，不受影響。
+- **語法與型別錯誤的用字隨 TOML 函式庫升級而變**：`line N, column M:` 的格式與一次列出所有錯誤都不變；型別錯誤多了鍵名。有比對訊息字串的程式要注意。
+- **接受 TOML 1.1 的寫法**：inline table 可以換行、結尾可以有逗號，字串可以寫 `\xHH`。用了這些寫法的設定檔舊版讀不了，退回舊版前要先改回來，或讓 daemon 經 API 改一次設定，把檔案重新寫過（匯入會照原樣寫進 setting 檔，不會重新寫）。
+- **unit 的型態與順序改了**：unit 是 `Type=notify`，排在 `network.target`、`network-online.target` 之前（見「開機順序」），不再等 `network-online.target`。`update.sh` 會換掉 unit 檔；退回舊版時 unit 跟著換回。自己寫的 unit 若有 `Before=systemcore.service` 或假設它「一啟動就算好了」，要檢查順序；`systemctl start`／`restart` 現在會等到就緒才返回。
 - **接管對象搬進唯讀檔**：原本寫死在程式裡的五項變成 `[network.takeover.*]`，出廠檔照舊列著，行為不變。用自己的唯讀檔時要把這一段加上，否則 systemCore 不接管任何網路管理程式（啟動時會記 WARN）。
 - **接管紀錄**：這一版開始，daemon 接管網路時會把它 mask、disable 的 unit 與換掉的 `resolv.conf` 連結記在 `[paths] state_dir`（預設 `/var/lib/systemcore`，唯讀檔不用加這一行）；目錄要可以寫，寫不進去時接管會停下、daemon 不啟動，`systemcore -check` 會先檢查。前一版做的接管沒有紀錄，`systemcore -release` 對它們的處理見上面的「移除」。
 - **唯讀檔的網卡表格改名**：`[network.interface.<名稱>]` 改成 `[network.physical.<名稱>]`，欄位不變（`control` 不寫時現在是 true）。舊的唯讀檔會因為不認得的鍵而載入失敗，要照新名稱改。`systemcore-setting.toml` 不用動，它的 `[network.interface.*]` 照舊。

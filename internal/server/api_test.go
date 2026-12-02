@@ -45,11 +45,14 @@ type harness struct {
 	etc   string
 
 	mu       sync.Mutex
-	failNext map[string]error  // "<tool> <first arg>" → error, once
-	failAll  map[string]error  // the same, every time
-	stopped  map[string]bool   // units a test stopped; everything else is active
-	load     map[string]string // LoadState of a unit a test changed; everything else is loaded
-	power    []string
+	failNext map[string]error // "<tool> <first arg>" → error, once
+	failAll  map[string]error // the same, every time
+	refuse   string           // a restore whose input has this is refused
+	// refuseAlso is another text of the same kind.
+	refuseAlso string
+	stopped    map[string]bool   // units a test stopped; everything else is active
+	load       map[string]string // LoadState of a unit a test changed; everything else is loaded
+	power      []string
 }
 
 func newHarness(t *testing.T, edit func(params string) string) *harness {
@@ -97,7 +100,7 @@ func newHarness(t *testing.T, edit func(params string) string) *harness {
 	sampler := monitor.NewSampler(p, sc)
 	net := netctl.New(p, h.nl, sc)
 	fw := fwctl.New(p, h.run)
-	net.ForwardAfter(fw.LastFailed)
+	net.ForwardAfter(fw.MayForward4, fw.MayForward6)
 	services := svcctl.New(p, sc)
 	services.OnResult = sampler.SetApplyResult
 	engine := reconcile.New(
@@ -132,6 +135,9 @@ func newHarness(t *testing.T, edit func(params string) string) *harness {
 func (h *harness) answer(c fake.Call) ([]byte, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.refuse != "" && strings.Contains(c.Stdin, h.refuse) || h.refuseAlso != "" && strings.Contains(c.Stdin, h.refuseAlso) {
+		return nil, fake.ExitError(c.Name, c.Args, 1, "no chain/target/match by that name")
+	}
 	key := ""
 	if len(c.Args) > 0 {
 		key = filepath.Base(c.Name) + " " + c.Args[0]

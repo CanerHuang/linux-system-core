@@ -544,3 +544,90 @@ func TestKernelFieldsAreWrittenOnlyWhenSet(t *testing.T) {
 		t.Errorf("the encoded setting does not validate: %v", err)
 	}
 }
+
+// TestReservedNames: all and default are the kernel's, in every place that
+// takes an interface name; the prefixes all* and default* are beginnings of
+// names, and fine.
+func TestReservedNames(t *testing.T) {
+	type ifcs = map[string]config.SettingInterface
+	const msg = "no interface can have it"
+	for _, name := range []string{"all", "default"} {
+		for where, edit := range map[string]func(p *config.Params, s *config.Setting){
+			"alias": func(p *config.Params, _ *config.Setting) {
+				p.Network.Physical[name] = config.PhysicalSpec{Device: "eth9"}
+			},
+			"device": func(p *config.Params, _ *config.Setting) {
+				p.Network.Physical["lan9"] = config.PhysicalSpec{Device: name}
+			},
+			"hide": func(p *config.Params, _ *config.Setting) { p.Network.Discover.Hide = []string{name} },
+			"forward list": func(p *config.Params, _ *config.Setting) {
+				p.Firewall.Forward.Interfaces = []string{"mgmt", name}
+			},
+			"snat list": func(p *config.Params, _ *config.Setting) { p.Firewall.Snat.Interfaces = []string{name} },
+			"input list": func(p *config.Params, _ *config.Setting) {
+				in := p.Firewall.Input["ssh"]
+				in.Interfaces = []string{name}
+				p.Firewall.Input["ssh"] = in
+			},
+			"default setting": func(p *config.Params, _ *config.Setting) {
+				p.DefaultSetting.Network.Interface[name] = config.SettingInterface{Kind: config.KindBridge}
+			},
+			"setting bridge": func(_ *config.Params, s *config.Setting) {
+				s.Network.Interface[name] = config.SettingInterface{Kind: config.KindBridge}
+			},
+			"setting vlan": func(_ *config.Params, s *config.Setting) {
+				s.Network.Interface[name] = config.SettingInterface{Kind: config.KindVlan, Parent: "mgmt", VlanID: 5}
+			},
+			"setting NIC": func(_ *config.Params, s *config.Setting) { s.Network.Interface[name] = config.SettingInterface{} },
+			"bridge port": func(_ *config.Params, s *config.Setting) {
+				s.Network.Interface["br0"] = config.SettingInterface{Kind: config.KindBridge, Ports: []string{name}}
+			},
+			"vlan parent": func(_ *config.Params, s *config.Setting) {
+				s.Network.Interface["v5"] = config.SettingInterface{Kind: config.KindVlan, Parent: name, VlanID: 5}
+			},
+			"forward rule": func(_ *config.Params, s *config.Setting) {
+				s.Firewall.Forward = map[string]config.SettingForward{"x": {Enabled: true, In: name}}
+			},
+			"dnat rule": func(_ *config.Params, s *config.Setting) {
+				s.Firewall.Dnat = map[string]config.SettingDnat{"x": {Enabled: true, In: name, Protocol: "tcp", Port: 80, To: "192.0.2.1"}}
+			},
+			"snat rule": func(_ *config.Params, s *config.Setting) {
+				s.Firewall.Snat = map[string]config.SettingSnat{"x": {Enabled: true, Out: name}}
+			},
+			"input rule": func(_ *config.Params, s *config.Setting) {
+				s.Firewall.Input["ssh"] = config.SettingInput{Enabled: true, Interfaces: []string{name}}
+			},
+		} {
+			store, p := networkParams(t)
+			p.Firewall.Forward.Max, p.Firewall.Dnat.Max, p.Firewall.Snat.Max = 8, 8, 8
+			s := store.Setting().Clone()
+			if s.Network.Interface == nil {
+				s.Network.Interface = ifcs{}
+			}
+			edit(p, s)
+			err := p.Validate()
+			if err == nil {
+				err = s.Validate(p)
+			}
+			if err == nil || !strings.Contains(err.Error(), msg) || !strings.Contains(err.Error(), `"`+name+`"`) {
+				t.Errorf("%s %q: %v", where, name, err)
+			}
+			t.Chdir("internal/config")
+		}
+
+		// A prefix is the beginning of a name, and so is a longer name.
+		store, p := networkParams(t)
+		p.Network.Discover.Hide = []string{name + "*"}
+		p.Firewall.Forward.Interfaces = []string{name + "*"}
+		p.Firewall.Snat.Interfaces = []string{name + "x"}
+		if err := p.Validate(); err != nil {
+			t.Errorf("%s*: %v", name, err)
+		}
+		s := store.Setting().Clone()
+		s.Network.Interface[name+"1"] = config.SettingInterface{Kind: config.KindBridge}
+		if err := s.Validate(p); err != nil {
+			t.Errorf("%s1: %v", name, err)
+		}
+		t.Chdir("internal/config")
+	}
+}

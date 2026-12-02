@@ -32,9 +32,9 @@ func params(dir string) config.GRPCParams {
 		UnixSocket:     filepath.Join(dir, "grpc.sock"),
 		UnixSocketMode: "0660",
 		Keepalive: config.KeepaliveParams{
-			Time:    config.Duration(10 * time.Second),
-			Timeout: config.Duration(3 * time.Second),
-			MinTime: config.Duration(5 * time.Second),
+			Time:    config.NewDuration(10 * time.Second),
+			Timeout: config.NewDuration(3 * time.Second),
+			MinTime: config.NewDuration(5 * time.Second),
 		},
 	}
 }

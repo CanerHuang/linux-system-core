@@ -41,12 +41,39 @@ func setting(enabled bool, inputs map[string]config.SettingInput) *config.Settin
 // chains exist, so -C answers what earlier -I / -A / -D calls left behind.
 // fail, when set, decides first whether a call errors.
 type host struct {
-	rules  map[string]bool
-	chains map[string]bool
-	fail   func(c fake.Call) bool
+	rules    map[string]bool
+	chains   map[string]bool
+	policies map[string]string // by binary and chain
+	// contents is what each chain holds, by binary, table and chain, as the
+	// last restore left it.
+	contents map[string]string
+	fail     func(c fake.Call) bool
 }
 
-func newHost() *host { return &host{rules: map[string]bool{}, chains: map[string]bool{}} }
+func newHost() *host {
+	return &host{rules: map[string]bool{}, chains: map[string]bool{}, policies: map[string]string{}, contents: map[string]string{}}
+}
+
+// restored puts what a restore's stdin declares into the chains it names.
+func (h *host) restored(bin, tbl, stdin string) {
+	bin = strings.TrimSuffix(bin, "-restore")
+	for _, line := range strings.Split(stdin, "\n") {
+		if rest, ok := strings.CutPrefix(line, ":"); ok {
+			name := strings.Fields(rest)[0]
+			h.chains[bin+" "+tbl+" "+name] = true
+			h.contents[bin+" "+tbl+" "+name] = ""
+		}
+	}
+	for _, line := range strings.Split(stdin, "\n") {
+		if rest, ok := strings.CutPrefix(line, "-A "); ok {
+			name, rule, _ := strings.Cut(rest, " ")
+			h.contents[bin+" "+tbl+" "+name] += rule + "\n"
+		}
+	}
+}
+
+// chain is what a chain of IPv4's holds.
+func (h *host) chain(bin, name string) string { return h.contents[bin+" filter "+name] }
 
 // ruleKey is a rule on filter's INPUT; chainKey one on any built-in chain.
 func ruleKey(bin string, rule []string) string { return chainKey(bin, "filter", "INPUT", rule) }
@@ -78,7 +105,24 @@ func (h *host) handle(c fake.Call) ([]byte, error) {
 			return nil, exit1
 		}
 		delete(h.rules, chainKey(c.Name, tbl, a[1], a[2:]))
+	case "--noflush":
+		h.restored(c.Name, strings.TrimPrefix(a[1], "--table="), c.Stdin)
+	case "-P":
+		h.policies[c.Name+" "+a[1]] = a[2]
 	case "-S", "-F":
+		if tbl == "filter" && (a[1] == "INPUT" || a[1] == "FORWARD") && a[0] == "-S" {
+			pol := h.policies[c.Name+" "+a[1]]
+			if pol == "" {
+				pol = "ACCEPT"
+			}
+			out := "-P " + a[1] + " " + pol + "\n"
+			for rule := range h.rules {
+				if r, ok := strings.CutPrefix(rule, c.Name+" filter "+a[1]+" "); ok {
+					out += "-A " + a[1] + " " + r + "\n"
+				}
+			}
+			return []byte(out), nil
+		}
 		if !h.chains[c.Name+" "+tbl+" "+a[1]] {
 			return nil, exit1
 		}
@@ -88,6 +132,20 @@ func (h *host) handle(c fake.Call) ([]byte, error) {
 		delete(h.chains, c.Name+" "+tbl+" "+a[1])
 	}
 	return nil, nil
+}
+
+// The payloads, as one string each, for the tests that compare them.
+func (c *Controller) inputPayload(f family, s *config.Setting) string {
+	return c.inputSection(f, s).payload(nil)
+}
+
+func (c *Controller) forwardPayload(f family, s *config.Setting) string {
+	return c.forwardSection(f, s).payload(nil)
+}
+
+func (c *Controller) natPayload(f family, s *config.Setting) (string, bool) {
+	sec := c.natSection(f, s)
+	return sec.payload(nil), len(sec.entries) > 0
 }
 
 func newTest(t *testing.T, fw config.FirewallParams, order []string) (*Controller, *fake.Runner, *host) {
@@ -299,12 +357,12 @@ func TestFailedStepNeverLocks(t *testing.T) {
 			if !slices.Contains(lines, ip6t+" -P INPUT DROP") {
 				t.Errorf("v6 did not converge after a v4 failure")
 			}
-			if !c.LastFailed() {
-				t.Error("LastFailed after a failed Apply")
+			if st := c.Status(); c.MayForward4() || !c.MayForward6() || st.State != StateUnprotected || st.LastError == "" {
+				t.Errorf("after a failed Apply: %+v, forward %v %v", st, c.MayForward4(), c.MayForward6())
 			}
 			h.fail = nil
-			if err := c.Apply(context.Background(), setting(true, nil)); err != nil || c.LastFailed() {
-				t.Errorf("Apply %v, LastFailed %v after it succeeded", err, c.LastFailed())
+			if err := c.Apply(context.Background(), setting(true, nil)); err != nil || !c.MayForward4() || c.Status().State != StateInPlace {
+				t.Errorf("Apply %v, %+v after it succeeded", err, c.Status())
 			}
 		})
 	}

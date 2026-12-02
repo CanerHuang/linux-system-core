@@ -111,11 +111,11 @@ func TestUnknownKeysSayWhereTheyAre(t *testing.T) {
 func TestSyntaxErrorSaysLineAndColumn(t *testing.T) {
 	store, _, _ := newStore(t)
 	err := store.Validate([]byte("[hostname]\nhostname = \"box\"\n[timezone\ntimezone = \"Asia/Taipei\"\n"))
-	if got := lines(err); len(got) != 1 || got[0] != "parse: line 3, column 10: toml: expected character ]" {
+	if got := lines(err); len(got) != 1 || got[0] != "parse: line 3, column 10: toml: expected ']' to close table name" {
 		t.Errorf("got %q", got)
 	}
 	err = store.Validate([]byte("[hostname]\nhostname = 5\n"))
-	containsAll(t, err, "parse: line 2, column 12: toml: cannot decode TOML integer")
+	containsAll(t, err, `parse: line 2, column 12: key "hostname.hostname": toml: cannot decode TOML integer`)
 }
 
 // TestRenamedTableSaysWhere: a params file from before [network.interface]

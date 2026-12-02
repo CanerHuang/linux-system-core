@@ -13,6 +13,7 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"systemcore/internal/config"
+	"systemcore/internal/subsys/fwctl"
 	"systemcore/internal/subsys/netctl"
 	api "systemcore/pkg/api/v1"
 )
@@ -296,7 +297,12 @@ func (a *API) applyNetwork(ctx context.Context, s *config.Setting) error {
 	// fails is logged and does not hold the network change back: it is the
 	// firewall that needs fixing, and its failure keeps forwarding off.
 	if err := a.d.Firewall.Refresh(ctx, s); err != nil {
-		log.Error().Err(err).Msg("server: the firewall could not follow the network change")
+		// Only rules left out: the rest followed.
+		if _, only := err.(*fwctl.SkippedError); only {
+			log.Error().Err(err).Msg("server: the firewall followed the network change; these rules are refused by the host and not installed")
+		} else {
+			log.Error().Err(err).Msg("server: the firewall could not follow the network change")
+		}
 	}
 	// The firewall has been up since startup, so forwarding can go on now.
 	return a.d.Net.ConvergeForwarding(ctx, s)

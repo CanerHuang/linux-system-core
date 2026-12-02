@@ -297,16 +297,18 @@ func TestSctpRules(t *testing.T) {
 	}
 }
 
-// TestSctpFailureNamesTheModule: a restore with sctp rules that fails says
-// the kernel needs xt_sctp; one without says nothing of it.
+// TestSctpFailureNamesTheModule: an sctp rule the host refuses says the kernel
+// needs xt_sctp; another rule says nothing of it.
 func TestSctpFailureNamesTheModule(t *testing.T) {
 	fw, order := firewall()
 	fw.IP6Tables, fw.IP6TablesRestore = "", ""
 	fw.Input["ngap"] = config.InputSpec{Protocol: "sctp", Port: 38412}
 	c, _, h := newTest(t, fw, append(order, "ngap"))
-	h.fail = func(call fake.Call) bool { return call.Name == iptR }
+	h.fail = func(call fake.Call) bool {
+		return strings.Contains(call.Stdin, " -p sctp ") || strings.Contains(call.Stdin, "--dport 22 ")
+	}
 	err := c.Apply(context.Background(), setting(true, map[string]config.SettingInput{"ngap": {Enabled: true}}))
-	if err == nil || !strings.Contains(err.Error(), "rebuild SYSTEMCORE chain (the setting has sctp rules, which need the kernel module xt_sctp)") {
+	if err == nil || !strings.Contains(err.Error(), "rebuild SYSTEMCORE chain: firewall.input.ngap is refused: simulated (the setting has sctp rules, which need the kernel module xt_sctp)") {
 		t.Errorf("with sctp: %v", err)
 	}
 	err = c.Apply(context.Background(), setting(true, map[string]config.SettingInput{"ssh": {Enabled: true}}))

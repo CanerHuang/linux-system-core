@@ -90,6 +90,27 @@ func TestFatalFailureStops(t *testing.T) {
 	}
 }
 
+// TestStartupNeverStops: at startup there is no setting to put back, so the
+// steps after a fatal one run as well, and the run still fails, without being
+// aborted.
+func TestStartupNeverStops(t *testing.T) {
+	var got []string
+	boom := errors.New("no such device")
+	e := New(
+		StepOf("net", fakeSub{"net", &got, boom}, true),
+		StepOf("fw", fakeSub{"fw", &got, nil}, false),
+		StepOf("svc.ssh", fakeSub{"svc.ssh", &got, nil}, false),
+	)
+	err := e.Startup(context.Background(), &config.Setting{})
+	var se *StepError
+	if !errors.Is(err, boom) || errors.Is(err, ErrAborted) || !errors.As(err, &se) || se.Step != "net" {
+		t.Errorf("err = %v, want the failure of net and no abort", err)
+	}
+	if !slices.Equal(got, []string{"reconcile net", "reconcile fw", "reconcile svc.ssh"}) {
+		t.Errorf("ran %q", got)
+	}
+}
+
 func TestCanceledContextStops(t *testing.T) {
 	var got []string
 	ctx, cancel := context.WithCancel(context.Background())

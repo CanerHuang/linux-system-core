@@ -123,7 +123,7 @@ func (a *API) mutate(ctx context.Context, rpc string, edit func(*config.Setting)
 // followed by applying the old setting again, which puts the host back where
 // the file says it is (INV-23). Every subsystem's apply is a converge, so
 // running it on the setting the host was already on is safe. The network
-// converge is told it is putting the host back (netctl.Restoring): what the
+// converge is told it is putting the host back (platform.Restoring): what the
 // old setting names and the host lacks was already missing, and a NIC the
 // failed change had just taken on gets its own addresses back.
 //
@@ -148,7 +148,7 @@ func (a *API) change(ctx context.Context, rpc string, apply func(context.Context
 	}
 	logFailure(rpc, err)
 	if applyFailed {
-		if rerr := apply(netctl.Restoring(ctx), a.d.Store.Setting()); rerr != nil {
+		if rerr := apply(platform.Restoring(ctx), a.d.Store.Setting()); rerr != nil {
 			// The host is now partly on the new setting and partly on the
 			// old: it is on neither.
 			a.Converged(false)

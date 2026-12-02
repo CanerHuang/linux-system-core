@@ -130,6 +130,9 @@ func (l *TakeoverLog) load() (*TakeoverRecord, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := CheckTOMLDepth(raw); err != nil {
+		return nil, fmt.Errorf("%s: %w", l.path, err)
+	}
 	r := &TakeoverRecord{}
 	if err := toml.Unmarshal(raw, r); err != nil {
 		return nil, fmt.Errorf("%s: %w", l.path, err)

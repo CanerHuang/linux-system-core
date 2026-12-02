@@ -1,15 +1,19 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
 	"testing"
 
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"systemcore/internal/config"
+	"systemcore/internal/platform"
 	api "systemcore/pkg/api/v1"
 )
 
@@ -188,5 +192,231 @@ func TestDeleteInterfaceWithFirewallRules(t *testing.T) {
 	}
 	if !torn {
 		t.Error("the nat chains stayed after the last nat rule went")
+	}
+}
+
+// TestFirewallActualState: the API says what the filter on the host is, not
+// only what the setting asks for, and lists what the host refused. Startup
+// and a put-back leave such a rule out; a change from the API is refused and
+// names it.
+func TestFirewallActualState(t *testing.T) {
+	ctx := context.Background()
+	h := networkHarness(t)
+	state := func() *api.FirewallState {
+		t.Helper()
+		st, err := h.api.FirewallGet(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sys, err := h.api.SystemStateGet(ctx, nil)
+		if err != nil || sys.GetFirewall().GetState() != st.GetState() {
+			t.Errorf("SystemStateGet has %q, FirewallGet %q (%v)", sys.GetFirewall().GetState(), st.GetState(), err)
+		}
+		return st
+	}
+	if st := state(); st.GetState() != "" {
+		t.Errorf("before anything was applied: %q", st.GetState())
+	}
+
+	// The host refuses ssh's rule: it is left out, the rest goes in.
+	h.refuse = "--dport 22 "
+	if err := h.api.d.Engine.Startup(ctx, h.store.Setting()); err == nil || !strings.Contains(err.Error(), "firewall.input.ssh is not installed") {
+		t.Errorf("startup: %v", err)
+	}
+	st := state()
+	if st.GetState() != "partial" || len(st.GetSkipped()) != 2 || !strings.Contains(st.GetLastError(), "ipv6: firewall.input.ssh") {
+		t.Errorf("at startup: %v", st)
+	}
+	if sk := st.GetSkipped(); len(sk) == 2 && (sk[0].GetKind() != "input" || sk[0].GetName() != "ssh" || sk[0].GetFamily() != "ipv4" ||
+		sk[1].GetFamily() != "ipv6" || sk[0].GetReason() != "no chain/target/match by that name") {
+		t.Errorf("skipped %v", sk)
+	}
+	if got := h.restored("SYSTEMCORE"); strings.Contains(got, "--dport 22 ") || !strings.Contains(got, "--dport 161 ") {
+		t.Errorf("the chain:\n%s", got)
+	}
+
+	// A change of another rule goes in: the one left out before is the same
+	// still. It does not touch the converge state; what is left out is listed.
+	h.api.Converged(true)
+	if _, err := h.api.FirewallRuleSet(ctx, &api.FirewallRuleSetRequest{Name: "snmp", Enabled: true, Sources: []string{"192.0.2.0/24"}}); err != nil {
+		t.Errorf("a change of another rule: %v", err)
+	}
+	if st := state(); st.GetState() != "partial" || len(st.GetSkipped()) != 2 || h.converge(t) != serving {
+		t.Errorf("after a change of another rule: %v, converge %v", st, h.converge(t))
+	}
+
+	// A rule of one's own that the host refuses is refused, and named alone.
+	h.refuse = "--dport"
+	_, err := h.api.FirewallRuleSet(ctx, &api.FirewallRuleSetRequest{Name: "snmp", Enabled: true, Sources: []string{"198.51.100.0/24"}})
+	if msg := status.Convert(err).Message(); code(err) != codes.Internal || !strings.Contains(msg, "firewall.input.snmp is refused: no chain/target/match by that name") ||
+		strings.Contains(msg, "input.ssh") {
+		t.Errorf("a rule that is refused anew: %v", err)
+	}
+	h.refuse = "--dport 22 "
+	if st := state(); st.GetState() != "partial" || h.converge(t) != notServing {
+		t.Errorf("after the put-back: %v, converge %v", st.GetState(), h.converge(t))
+	}
+	if err := h.api.d.Firewall.Reconcile(ctx, h.store.Setting()); err == nil {
+		t.Error("the rule went in")
+	}
+
+	// Importing the same setting goes in too, but the box is not on all of
+	// it: the converge state says so.
+	blob, err := h.api.ConfigExport(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.api.Converged(true)
+	if _, err := h.api.ConfigImport(ctx, blob); err != nil || h.converge(t) != notServing {
+		t.Errorf("importing the same setting: %v, converge %v", err, h.converge(t))
+	}
+
+	// A network change follows leniently.
+	if _, err := h.api.NetworkSet(ctx, &api.NetworkSetRequest{Name: "mgmt", Ips: []string{"10.0.0.1/24"}}); err != nil {
+		t.Errorf("a network change: %v", err)
+	}
+	if st := state(); st.GetState() != "partial" {
+		t.Errorf("after a network change: %q", st.GetState())
+	}
+
+	// Turning the rule off goes in, and the filter is whole again; an import
+	// then puts the converge state right.
+	if _, err := h.api.FirewallRuleSet(ctx, &api.FirewallRuleSetRequest{Name: "ssh"}); err != nil {
+		t.Fatal(err)
+	}
+	if st := state(); st.GetState() != "in_place" || len(st.GetSkipped()) != 0 || st.GetLastError() != "" {
+		t.Errorf("with the rule off: %v", st)
+	}
+	if blob, err = h.api.ConfigExport(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.api.ConfigImport(ctx, blob); err != nil || h.converge(t) != serving {
+		t.Errorf("importing it whole: %v, converge %v", err, h.converge(t))
+	}
+
+	// Off, and then nothing that goes in.
+	if _, err := h.api.FirewallSet(ctx, &api.FirewallSetRequest{Enabled: false}); err != nil {
+		t.Fatal(err)
+	}
+	if st := state(); st.GetState() != "off" || st.GetEnabled() {
+		t.Errorf("off: %v", st)
+	}
+	h.failAll = map[string]error{"iptables-restore --noflush": errors.New("restore failed"), "ip6tables-restore --noflush": errors.New("restore failed")}
+	if _, err := h.api.FirewallSet(ctx, &api.FirewallSetRequest{Enabled: true}); code(err) != codes.Internal {
+		t.Errorf("on with no working restore: %v", err)
+	}
+	h.refuse = ""
+	if err := h.api.d.Engine.Startup(ctx, h.store.Setting()); err != nil {
+		t.Errorf("startup with the firewall off: %v", err)
+	}
+	if err := h.api.d.Firewall.Reconcile(ctx, setOn(h)); err == nil {
+		t.Error("the filter went in with no working restore")
+	}
+	if st := state(); st.GetState() != "unprotected" || !strings.Contains(st.GetLastError(), "restore failed") {
+		t.Errorf("nothing goes in: %v", st)
+	}
+}
+
+// setOn is the setting with the firewall on.
+func setOn(h *harness) *config.Setting {
+	s := h.store.Setting().Clone()
+	s.Firewall.Enabled = true
+	return s
+}
+
+// TestForwardingFollowsThePutBack: a change refused over a rule the host does
+// not take does not turn forwarding off: the filter of before is in place.
+func TestForwardingFollowsThePutBack(t *testing.T) {
+	ctx := context.Background()
+	h := networkHarness(t)
+	if err := h.api.d.Engine.Startup(ctx, h.store.Setting()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.api.NetworkInterfaceKernelSet(ctx, &api.NetworkInterfaceKernelSetRequest{Name: "mgmt", IpForward: proto1(1)}); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.nl.Conf(platform.IPv4Forwarding, "eth0"); got != 1 {
+		t.Fatalf("forwarding %d", got)
+	}
+	h.refuse = "192.0.2.0/24"
+	if _, err := h.api.FirewallForwardSet(ctx, &api.FirewallForward{Name: "x", Enabled: true, Sources: []string{"192.0.2.0/24"}}); code(err) != codes.Internal {
+		t.Errorf("a rule the host does not take: %v", err)
+	}
+	if !h.api.d.Firewall.MayForward4() {
+		t.Error("the filter of before is not in place")
+	}
+	if got := h.nl.Conf(platform.IPv4Forwarding, "eth0"); got != 1 {
+		t.Errorf("forwarding %d after a refused change", got)
+	}
+}
+
+func proto1(v uint32) *uint32 { return &v }
+
+// TestRulesAreTurnedOffOneByOne: with two rules the host refuses left out at
+// startup, each can be turned off or deleted over the API, in any order.
+func TestRulesAreTurnedOffOneByOne(t *testing.T) {
+	ctx := context.Background()
+	h := networkHarness(t)
+	if _, err := h.api.FirewallForwardSet(ctx, &api.FirewallForward{Name: "f2", Enabled: true, Protocol: "sctp", Port: 4000}); err != nil {
+		t.Fatal(err)
+	}
+	// Both refuse together: ssh's port and the forward rule's.
+	h.refuse = "--dport 22 "
+	h.refuseAlso = "--dport 4000 "
+	if err := h.api.d.Engine.Startup(ctx, h.store.Setting()); err == nil {
+		t.Fatal("nothing was left out")
+	}
+	if st, _ := h.api.FirewallGet(ctx, nil); len(st.GetSkipped()) != 4 {
+		t.Fatalf("skipped %v", st.GetSkipped())
+	}
+	if _, err := h.api.FirewallForwardDelete(ctx, &api.FirewallRuleRef{Name: "f2"}); err != nil {
+		t.Errorf("deleting f2: %v", err)
+	}
+	if st, _ := h.api.FirewallGet(ctx, nil); st.GetState() != "partial" || len(st.GetSkipped()) != 2 {
+		t.Errorf("after f2: %v", st.GetSkipped())
+	}
+	if _, err := h.api.FirewallRuleSet(ctx, &api.FirewallRuleSetRequest{Name: "ssh"}); err != nil {
+		t.Errorf("turning ssh off: %v", err)
+	}
+	if st, _ := h.api.FirewallGet(ctx, nil); st.GetState() != "in_place" || len(st.GetSkipped()) != 0 {
+		t.Errorf("after both: %v", st)
+	}
+}
+
+// TestNetworkChangeLogSaysWhetherTheFirewallFollowed: with only rules left
+// out, the log says the firewall followed and which; a filter that could not
+// follow is another line.
+func TestNetworkChangeLogSaysWhetherTheFirewallFollowed(t *testing.T) {
+	ctx := context.Background()
+	h := networkHarness(t)
+	if err := h.api.d.Engine.Startup(ctx, h.store.Setting()); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	saved := log.Logger
+	log.Logger = zerolog.New(&out)
+	defer func() { log.Logger = saved }()
+	const followed, not = "the firewall followed the network change", "the firewall could not follow the network change"
+
+	h.refuse = "--dport 22 "
+	if _, err := h.api.NetworkSet(ctx, &api.NetworkSetRequest{Name: "mgmt", Ips: []string{"10.0.0.9/24"}}); err != nil {
+		t.Fatal(err)
+	}
+	// Nothing about the rules changed, so the filter is not applied again: it
+	// is when a bridge comes.
+	if _, err := h.api.NetworkInterfaceSet(ctx, &api.NetworkInterfaceSetRequest{Name: "br7", Kind: config.KindBridge}); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); !strings.Contains(got, followed) || !strings.Contains(got, "firewall.input.ssh is not installed") || strings.Contains(got, not) {
+		t.Errorf("rules left out:\n%s", got)
+	}
+	out.Reset()
+	h.refuse = ""
+	h.failAll = map[string]error{"iptables-restore --noflush": errors.New("restore failed"), "ip6tables-restore --noflush": errors.New("restore failed")}
+	if _, err := h.api.NetworkInterfaceSet(ctx, &api.NetworkInterfaceSetRequest{Name: "br8", Kind: config.KindBridge}); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); !strings.Contains(got, not) || strings.Contains(got, followed) {
+		t.Errorf("not followed:\n%s", got)
 	}
 }

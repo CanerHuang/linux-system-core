@@ -19,6 +19,75 @@ const (
 	snatChain    = "SYSTEMCORE-SNAT"
 )
 
+// The kinds of rule, as the setting names their tables.
+const (
+	kindInput   = "input"
+	kindForward = "forward"
+	kindDnat    = "dnat"
+	kindSnat    = "snat"
+)
+
+// The sections of a family, in the order they go in.
+const (
+	sectionInput   = "input"
+	sectionForward = "forward"
+	sectionNat     = "nat"
+)
+
+// entry is one rule of the setting — one [firewall.input.<name>], one
+// forward, dnat or snat rule — as the lines it puts in its chain for one
+// family. It goes in as a whole or not at all.
+type entry struct {
+	kind, name string
+	chain      string
+	lines      []string
+}
+
+// section is the contents of one or two of this package's chains, replaced
+// together by one restore. name tells the three of a family apart.
+type section struct {
+	name   string
+	table  string
+	chains []string
+	// static are lines no rule of the setting is behind, ahead of the rest.
+	static  []string
+	entries []entry
+}
+
+// chainNames is the chains of sec, for an error.
+func (sec section) chainNames() string {
+	names := strings.Join(sec.chains, " and ") + " chain"
+	if len(sec.chains) > 1 {
+		names += "s"
+	}
+	return names
+}
+
+// payload renders the iptables-restore input that replaces the chains'
+// contents, leaving out the entries in skip. With --noflush, declaring a
+// chain flushes just that chain, so the swap is atomic and leaves every
+// other chain alone.
+func (sec section) payload(skip map[int]bool) string {
+	var b strings.Builder
+	b.WriteString("*" + sec.table + "\n")
+	for _, ch := range sec.chains {
+		b.WriteString(":" + ch + " - [0:0]\n")
+	}
+	for _, l := range sec.static {
+		b.WriteString("-A " + sec.chains[0] + " " + l + "\n")
+	}
+	for i, e := range sec.entries {
+		if skip[i] {
+			continue
+		}
+		for _, l := range e.lines {
+			b.WriteString("-A " + e.chain + " " + l + "\n")
+		}
+	}
+	b.WriteString("COMMIT\n")
+	return b.String()
+}
+
 // device is the kernel's name for an interface name of the setting.
 func (c *Controller) device(name string) string {
 	if spec, ok := c.net.Physical[name]; ok {
@@ -143,9 +212,7 @@ func (c *Controller) inputDevices(spec config.InputSpec, in config.SettingInput,
 	return devices, true
 }
 
-// inputPayload renders the iptables-restore input that replaces SYSTEMCORE's
-// contents for one family. With --noflush, declaring the chain flushes just
-// that chain, so the swap is atomic and leaves every other chain alone.
+// inputSection is SYSTEMCORE's contents for one family.
 //
 // Per rule, in declaration order:
 //
@@ -159,9 +226,8 @@ func (c *Controller) inputDevices(spec config.InputSpec, in config.SettingInput,
 // each rule has the final say over its own port. It is also why two rules
 // may not take one port: the first rule's DROP would swallow the second's
 // sources.
-func (c *Controller) inputPayload(f family, s *config.Setting) string {
-	var b strings.Builder
-	b.WriteString("*filter\n:" + chain + " - [0:0]\n")
+func (c *Controller) inputSection(f family, s *config.Setting) section {
+	sec := section{name: sectionInput, table: "filter", chains: []string{chain}}
 	for _, r := range c.rules {
 		in := s.Firewall.Input[r.name]
 		if !in.Enabled {
@@ -183,37 +249,39 @@ func (c *Controller) inputPayload(f family, s *config.Setting) string {
 		if !limited {
 			devices = []string{""}
 		}
+		e := entry{kind: kindInput, name: r.name, chain: chain}
 		for _, dev := range devices {
 			for _, src := range srcs {
 				l := base
 				l.src, l.in, l.target = src, dev, "ACCEPT"
-				fmt.Fprintf(&b, "-A %s %s\n", chain, l)
+				e.lines = append(e.lines, l.String())
 			}
 		}
 		l := base
 		l.target = "DROP"
-		fmt.Fprintf(&b, "-A %s %s\n", chain, l)
+		e.lines = append(e.lines, l.String())
+		sec.entries = append(sec.entries, e)
 	}
-	b.WriteString("COMMIT\n")
-	return b.String()
+	return sec
 }
 
-// forwardPayload renders SYSTEMCORE-FORWARD for one family: connections
-// already let through and their related ICMP errors, connections a dnat rule
-// forwarded, traffic within each of the setting's bridges, then each enabled
-// forward rule. Nothing ends it: what no line accepts meets the policy.
+// forwardSection is SYSTEMCORE-FORWARD's contents for one family:
+// connections already let through and their related ICMP errors, connections
+// a dnat rule forwarded, traffic within each of the setting's bridges, then
+// each enabled forward rule. Nothing ends it: what no line accepts meets the
+// policy.
 //
 // A bridge's own traffic only reaches FORWARD with br_netfilter loaded (as
 // docker does); without its line the firewall would cut the bridge in two.
-func (c *Controller) forwardPayload(f family, s *config.Setting) string {
-	var b strings.Builder
-	b.WriteString("*filter\n:" + forwardChain + " - [0:0]\n")
-	b.WriteString("-A " + forwardChain + " -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n")
-	b.WriteString("-A " + forwardChain + " -m conntrack --ctstate DNAT -j ACCEPT\n")
+func (c *Controller) forwardSection(f family, s *config.Setting) section {
+	sec := section{name: sectionForward, table: "filter", chains: []string{forwardChain}, static: []string{
+		"-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
+		"-m conntrack --ctstate DNAT -j ACCEPT",
+	}}
 	for _, name := range sortedNames(s.Network.Interface) {
 		if s.Network.Interface[name].Kind == config.KindBridge {
 			dev := c.device(name)
-			fmt.Fprintf(&b, "-A %s %s\n", forwardChain, ruleLine{in: dev, out: dev, target: "ACCEPT"})
+			sec.static = append(sec.static, ruleLine{in: dev, out: dev, target: "ACCEPT"}.String())
 		}
 	}
 	for _, name := range sortedNames(s.Firewall.Forward) {
@@ -239,30 +307,28 @@ func (c *Controller) forwardPayload(f family, s *config.Setting) string {
 		if r.Port != 0 {
 			base.dport = dport(config.PortRange{Start: r.Port, End: max(r.Port, r.PortEnd)})
 		}
+		e := entry{kind: kindForward, name: name, chain: forwardChain}
 		for _, src := range srcs {
 			for _, dst := range dsts {
 				l := base
 				l.src, l.dst = src, dst
-				fmt.Fprintf(&b, "-A %s %s\n", forwardChain, l)
+				e.lines = append(e.lines, l.String())
 			}
 		}
+		sec.entries = append(sec.entries, e)
 	}
-	b.WriteString("COMMIT\n")
-	return b.String()
+	return sec
 }
 
-// natPayload renders SYSTEMCORE-DNAT and SYSTEMCORE-SNAT for one family, and
-// reports whether there is a rule in either: with none, the nat table is not
-// touched at all.
+// natSection is SYSTEMCORE-DNAT's and SYSTEMCORE-SNAT's contents for one
+// family. With no entry in it, the nat table is not touched at all.
 //
 // A dnat rule only takes connections to one of this box's own addresses
 // (addrtype LOCAL): traffic passing through to the same port elsewhere is
 // left alone. The family of its to decides where it goes; a snat rule's is
 // its to's, or with none, its sources', or both.
-func (c *Controller) natPayload(f family, s *config.Setting) (string, bool) {
-	var b strings.Builder
-	b.WriteString("*nat\n:" + dnatChain + " - [0:0]\n:" + snatChain + " - [0:0]\n")
-	rules := 0
+func (c *Controller) natSection(f family, s *config.Setting) section {
+	sec := section{name: sectionNat, table: "nat", chains: []string{dnatChain, snatChain}}
 	for _, name := range sortedNames(s.Firewall.Dnat) {
 		r := s.Firewall.Dnat[name]
 		to, err := netip.ParseAddr(r.To)
@@ -279,11 +345,14 @@ func (c *Controller) natPayload(f family, s *config.Setting) (string, bool) {
 		if r.In != "" {
 			base.in = c.device(r.In)
 		}
+		e := entry{kind: kindDnat, name: name, chain: dnatChain}
 		for _, src := range srcs {
 			l := base
 			l.src = src
-			fmt.Fprintf(&b, "-A %s %s\n", dnatChain, l)
-			rules++
+			e.lines = append(e.lines, l.String())
+		}
+		if len(e.lines) > 0 {
+			sec.entries = append(sec.entries, e)
 		}
 	}
 	for _, name := range sortedNames(s.Firewall.Snat) {
@@ -303,14 +372,13 @@ func (c *Controller) natPayload(f family, s *config.Setting) (string, bool) {
 		if !ok {
 			continue
 		}
+		e := entry{kind: kindSnat, name: name, chain: snatChain}
 		for _, src := range srcs {
-			l := ruleLine{src: src, out: c.device(r.Out), comment: name, target: target}
-			fmt.Fprintf(&b, "-A %s %s\n", snatChain, l)
-			rules++
+			e.lines = append(e.lines, ruleLine{src: src, out: c.device(r.Out), comment: name, target: target}.String())
 		}
+		sec.entries = append(sec.entries, e)
 	}
-	b.WriteString("COMMIT\n")
-	return b.String(), rules > 0
+	return sec
 }
 
 func sortedNames[T any](m map[string]T) []string { return slices.Sorted(maps.Keys(m)) }

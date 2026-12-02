@@ -65,9 +65,9 @@ type Controller struct {
 	// confPrior holds what the interfaces' own kernel parameters were before
 	// the change being applied wrote them, for putting back should it fail.
 	confPrior map[confKey]int
-	// firewallFailed reports whether the firewall's last update failed; see
-	// ForwardAfter.
-	firewallFailed func() bool
+	// mayForward4 and mayForward6 report whether forwarding of each family
+	// may go on while the setting has the firewall on; see ForwardAfter.
+	mayForward4, mayForward6 func() bool
 	// record is where the takeover notes what it changes; nil notes nothing.
 	record *platform.TakeoverLog
 

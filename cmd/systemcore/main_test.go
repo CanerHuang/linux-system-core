@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"systemcore/internal/platform/fake"
 )
 
 // TestMain runs the daemon itself when the test binary is started with
@@ -86,5 +88,44 @@ func TestOneLoadProblemIsTheFatalLineAlone(t *testing.T) {
 	if code != 1 || strings.Contains(out, " ERR ") || !strings.Contains(out, " FTL load configuration") ||
 		!strings.Contains(out, `server.grpc.listen \"nowhere\" must be host:port`) || strings.Contains(out, "problems=") {
 		t.Errorf("exit %d:\n%s", code, out)
+	}
+}
+
+// TestTooDeepFilesAreLoadProblems: a file nested millions deep is a load
+// problem as any other, at startup and for -check: one line on it, exit 1.
+func TestTooDeepFilesAreLoadProblems(t *testing.T) {
+	params := checkParams(t, nil)
+	raw, err := os.ReadFile(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	write := func(name, doc string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(doc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	try := func(what, args string) {
+		t.Helper()
+		out, code := runMain(t, args)
+		if code != 1 || !strings.Contains(out, ": line ") || len(out) > 2000 ||
+			strings.Contains(out, "stack overflow") || strings.Contains(out, "a.a.a") {
+			t.Errorf("%s: exit %d, %d bytes: %.500s", what, code, len(out), out)
+		}
+	}
+	none := filepath.Join(dir, "none.toml")
+	for shape, doc := range fake.DeepTOML("service.snmp.vars", 3_000_000) {
+		setting := write("setting.toml", doc)
+		try(shape+" setting -check", "-check -config "+params+" -setting "+setting)
+		try(shape+" setting", "-config "+params+" -setting "+setting)
+		top := write("setting-top.toml", fake.DeepTOML("", 3_000_000)[shape])
+		try(shape+" setting at the top -check", "-check -config "+params+" -setting "+top)
+	}
+	for shape, doc := range fake.DeepTOML("default_setting.service.snmp.vars", 3_000_000) {
+		deep := write("params.toml", string(raw)+"\n"+doc)
+		try(shape+" params -check", "-check -config "+deep+" -setting "+none)
+		try(shape+" params", "-config "+deep+" -setting "+none)
 	}
 }

@@ -1,10 +1,19 @@
 [Unit]
 Description=SystemCore daemon
-Wants=network-online.target
-After=network-online.target
+# systemCore is what sets the network up, so it is ordered like the network
+# managers: network.target and network-online.target are not reached until it
+# says it is ready, and what is ordered after them finds the interfaces, the
+# routes, the firewall, resolv.conf, the host name and the time zone set up.
+Wants=network.target
+After=network-pre.target
+Before=network.target network-online.target
 
 [Service]
-Type=simple
+# Ready when everything but the services is set up, and at the latest 60
+# seconds after the start: systemctl start and restart return then. The
+# services are started after it.
+Type=notify
+TimeoutStartSec=90
 WorkingDirectory=/opt/systemcore/running/daemon/systemcore
 ExecStart=/opt/systemcore/running/daemon/systemcore/systemcore \
     --config /opt/systemcore/running/daemon/systemcore/conf/systemcore.toml \

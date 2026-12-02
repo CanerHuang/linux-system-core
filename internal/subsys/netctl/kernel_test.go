@@ -46,8 +46,8 @@ func TestNothingWrittenTouchesNothing(t *testing.T) {
 
 // TestBoxParamsGoEverywhere: [network.kernel] goes to all, default and every
 // device — rp_filter's effective value is the larger of all and the
-// device's — except ipv6_forwarding, which is all alone. A second run only
-// reads.
+// device's — except ipv6_forwarding, which is all alone and, being on, goes
+// in with the forwarding step. A second run only reads.
 func TestBoxParamsGoEverywhere(t *testing.T) {
 	ctx := context.Background()
 	tp := newTopo(t)
@@ -78,12 +78,22 @@ func TestBoxParamsGoEverywhere(t *testing.T) {
 			t.Errorf("keep_addr_on_down on %s = %d", dev, got)
 		}
 	}
+	if w := sysctls(tp.nl.Calls()); slices.Contains(w, "sysctl ipv6/conf/all/forwarding 1") {
+		t.Errorf("ipv6_forwarding = 1 went in with the rest: %q", w)
+	}
+	s := ifcs(map[string]config.SettingInterface{})
+	if err := tp.c.ReconcileForwarding(ctx, s); err != nil {
+		t.Fatal(err)
+	}
 	if w := sysctls(tp.nl.Calls()); slices.Contains(w, "sysctl ipv6/conf/eth1/forwarding 1") ||
 		!slices.Contains(w, "sysctl ipv6/conf/all/forwarding 1") {
 		t.Errorf("ipv6_forwarding writes %q, want all alone", w)
 	}
 	tp.nl.ResetCalls()
 	if err := tp.c.ConvergeKernel(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := tp.c.ReconcileForwarding(ctx, s); err != nil {
 		t.Fatal(err)
 	}
 	if w := sysctls(tp.nl.Calls()); len(w) > 0 {
@@ -174,7 +184,7 @@ func TestOwnParamRefusalIsPutBack(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 	tp.nl.Fail = nil
-	if err := tp.c.ConvergeInterfaces(Restoring(ctx), old); err != nil {
+	if err := tp.c.ConvergeInterfaces(platform.Restoring(ctx), old); err != nil {
 		t.Fatalf("put back: %v", err)
 	}
 	if tp.nl.Conf(platform.IPv6Disable, "eth2") != 0 || tp.nl.Conf(platform.IPv6AcceptRA, "eth1") != 1 {
@@ -198,10 +208,10 @@ func TestForwardingPutBack(t *testing.T) {
 	if err := tp.c.ConvergeForwarding(ctx, s); err != nil {
 		t.Fatal(err)
 	}
-	if err := tp.c.ConvergeInterfaces(Restoring(ctx), old); err != nil {
+	if err := tp.c.ConvergeInterfaces(platform.Restoring(ctx), old); err != nil {
 		t.Fatal(err)
 	}
-	if err := tp.c.ConvergeForwarding(Restoring(ctx), old); err != nil {
+	if err := tp.c.ConvergeForwarding(platform.Restoring(ctx), old); err != nil {
 		t.Fatal(err)
 	}
 	if tp.nl.Conf(platform.IPv4Forwarding, "eth2") != 0 {
@@ -262,16 +272,16 @@ func TestRelinkWritesEverything(t *testing.T) {
 	}
 }
 
-// TestForwardingWaitsForAFailedFirewall: with the setting's firewall enabled
-// and its last update failed, no ip_forward = 1 is written — by the
+// TestForwardingWaitsForTheFilter: with the setting's firewall enabled and
+// the IPv4 filter not in place, no ip_forward = 1 is written — by the
 // forwarding step or by a relink — and FORWARD left open by the failure stays
 // harmless. With the firewall disabled in the setting it goes on as usual;
-// once the firewall is in place it goes on too.
-func TestForwardingWaitsForAFailedFirewall(t *testing.T) {
+// once the filter is in place it goes on too.
+func TestForwardingWaitsForTheFilter(t *testing.T) {
 	ctx := context.Background()
 	tp := newTopo(t)
-	failed := true
-	tp.c.ForwardAfter(func() bool { return failed })
+	inPlace := false
+	tp.c.ForwardAfter(func() bool { return inPlace }, func() bool { return true })
 	s := ifcs(map[string]config.SettingInterface{
 		"eth2": {IPForward: intp(1)},
 		"v5":   {Kind: config.KindVlan, Parent: "eth3", VlanID: 5, IPForward: intp(1)},
@@ -286,19 +296,19 @@ func TestForwardingWaitsForAFailedFirewall(t *testing.T) {
 		t.Fatal(err)
 	}
 	if tp.nl.Conf(platform.IPv4Forwarding, "eth2") != 0 || tp.nl.Conf(platform.IPv4Forwarding, "v5") != 0 {
-		t.Error("forwarding went on while the firewall's last update had failed")
+		t.Error("forwarding went on while the filter was not in place")
 	}
 
-	failed = false
+	inPlace = true
 	if err := tp.c.ConvergeForwarding(ctx, s); err != nil {
 		t.Fatal(err)
 	}
 	if tp.nl.Conf(platform.IPv4Forwarding, "eth2") != 1 || tp.nl.Conf(platform.IPv4Forwarding, "v5") != 1 {
-		t.Error("forwarding not on once the firewall is in place")
+		t.Error("forwarding not on once the filter is in place")
 	}
 
 	tp = newTopo(t)
-	tp.c.ForwardAfter(func() bool { return true })
+	tp.c.ForwardAfter(func() bool { return false }, func() bool { return false })
 	s.Firewall.Enabled = false
 	tp.converge(t, s)
 	if err := tp.c.ConvergeForwarding(ctx, s); err != nil {
@@ -306,5 +316,72 @@ func TestForwardingWaitsForAFailedFirewall(t *testing.T) {
 	}
 	if tp.nl.Conf(platform.IPv4Forwarding, "eth2") != 1 {
 		t.Error("with the firewall disabled, forwarding waited for it")
+	}
+}
+
+// TestIPv6ForwardingWaitsForTheFilter: an ipv6_forwarding of 1 is not written
+// by the kernel parameters' step but by the forwarding step, and there only
+// with the IPv6 filter in place, unless the firewall is off. One that is
+// already on stays on. A 0 goes in with the rest, whatever the filter.
+func TestIPv6ForwardingWaitsForTheFilter(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name         string
+		on, v6, v4   bool // the setting's firewall; the families' filters
+		before, want int
+	}{
+		{name: "in place", on: true, v6: true, want: 1},
+		{name: "not in place", on: true, v4: true, want: 0},
+		{name: "not in place, on already", on: true, before: 1, want: 1},
+		{name: "firewall off", want: 1},
+		{name: "IPv4's filter is another matter", on: true, v6: true, want: 1},
+	} {
+		tp := newTopo(t)
+		tp.p.Network.Kernel = config.KernelParams{IPv6Forwarding: intp(1)}
+		_ = tp.nl.ConfSet(platform.IPv6Forwarding, platform.ConfAll, tc.before)
+		tp.c.ForwardAfter(func() bool { return tc.v4 }, func() bool { return tc.v6 })
+		s := ifcs(map[string]config.SettingInterface{})
+		s.Firewall.Enabled = tc.on
+		if err := tp.c.ConvergeKernel(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+		if got := tp.nl.Conf(platform.IPv6Forwarding, platform.ConfAll); got != tc.before {
+			t.Errorf("%s: the kernel parameters' step wrote %d", tc.name, got)
+		}
+		if err := tp.c.ReconcileForwarding(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+		if got := tp.nl.Conf(platform.IPv6Forwarding, platform.ConfAll); got != tc.want {
+			t.Errorf("%s: %d, want %d", tc.name, got, tc.want)
+		}
+	}
+
+	tp := newTopo(t)
+	tp.p.Network.Kernel = config.KernelParams{IPv6Forwarding: intp(0)}
+	_ = tp.nl.ConfSet(platform.IPv6Forwarding, platform.ConfAll, 1)
+	s := ifcs(map[string]config.SettingInterface{})
+	s.Firewall.Enabled = true
+	tp.c.ForwardAfter(func() bool { return false }, func() bool { return false })
+	if err := tp.c.ConvergeKernel(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if got := tp.nl.Conf(platform.IPv6Forwarding, platform.ConfAll); got != 0 {
+		t.Errorf("a 0 waited for the filter: %d", got)
+	}
+}
+
+// TestIPv6ForwardingFailureNeverRefusesAChange: what [network.kernel] cannot
+// write fails the startup step and is only logged by a change's.
+func TestIPv6ForwardingFailureNeverRefusesAChange(t *testing.T) {
+	ctx := context.Background()
+	tp := newTopo(t)
+	tp.p.Network.Kernel = config.KernelParams{IPv6Forwarding: intp(1)}
+	tp.nl.Fail = map[string]error{"sysctl ipv6/conf/all/forwarding": unix.EPERM}
+	s := ifcs(map[string]config.SettingInterface{})
+	if err := tp.c.ReconcileForwarding(ctx, s); err == nil || !strings.Contains(err.Error(), "network.kernel.ipv6_forwarding = 1") {
+		t.Errorf("at startup: %v", err)
+	}
+	if err := tp.c.ConvergeForwarding(ctx, s); err != nil {
+		t.Errorf("on a change: %v", err)
 	}
 }

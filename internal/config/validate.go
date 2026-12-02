@@ -582,10 +582,13 @@ func (d DiscoverParams) validate() error {
 			}
 			// "*" alone is the one way to list nothing but the NICs with
 			// alternative names.
-			if !(prefix && stem == "") {
-				return checkDeviceName(where, stem)
+			switch {
+			case prefix && stem == "":
+				return nil
+			case prefix:
+				return checkDeviceChars(where, stem)
 			}
-			return nil
+			return checkDeviceName(where, stem)
 		}()) {
 			continue
 		}
@@ -997,7 +1000,24 @@ func checkUnit(where, unit string, template bool) error {
 // checks it at startup before it stops anything. That is a fact about the host
 // and not about the file: the box this is deployed on may well name its NICs
 // enp6s18 rather than eth0, and either way the answer can change between boots.
+//
+// all and default are refused too: the kernel has a directory by each name
+// under /proc/sys/net/ipv4/conf and ipv6/conf, and refuses to make a device
+// called that. Nothing that is not an interface is named by them.
 func checkDeviceName(where, device string) error {
+	if err := checkDeviceChars(where, device); err != nil {
+		return err
+	}
+	if device == "all" || device == "default" {
+		return fmt.Errorf("%s %q: the name is the kernel's own and no interface can have it", where, device)
+	}
+	return nil
+}
+
+// checkDeviceChars is checkDeviceName without the reserved names, for what is
+// the beginning of a name: "default*" is every interface that begins with
+// default.
+func checkDeviceChars(where, device string) error {
 	if device == "" {
 		return fmt.Errorf("%s is empty", where)
 	}

@@ -29,6 +29,11 @@ type boxParam struct {
 	all bool
 }
 
+// waits reports whether b is written after the firewall step, not with the
+// rest: IPv6 forwarding going on must not come before the filter is in
+// place.
+func (b boxParam) waits() bool { return b.p == platform.IPv6Forwarding && b.v == 1 }
+
 // box returns what [network.kernel] sets, in a fixed order.
 func (c *Controller) box() []boxParam {
 	k := c.p.Network.Kernel
@@ -51,7 +56,9 @@ func (c *Controller) box() []boxParam {
 
 // ConvergeKernel writes [network.kernel] to all, default and every device on
 // the host. With nothing in it, it touches nothing. It is diff-aware: a value
-// already in place is only read.
+// already in place is only read. An ipv6_forwarding of 1 is not written here:
+// it waits for the firewall (ConvergeForwarding). A 0 is, before anything
+// else.
 //
 // A failure is about the params file and the host, never about a setting
 // change, so callers log it rather than refuse the change.
@@ -81,7 +88,7 @@ func (c *Controller) writeBox(top bool, devices []string) error {
 		targets := devices
 		switch {
 		case b.all:
-			if !top {
+			if !top || b.waits() {
 				continue
 			}
 			targets = []string{platform.ConfAll}
@@ -225,17 +232,17 @@ func (c *Controller) restoreConf() []error {
 	return errs
 }
 
-// ForwardAfter makes IPv4 forwarding wait for the firewall: while the
-// setting has the firewall enabled and failed reports its last update
-// failed, no interface's ip_forward = 1 is written. FORWARD may still be
-// ACCEPT then, and forwarding on would let every interface reach every
-// other. It is set once, before the first converge.
-func (c *Controller) ForwardAfter(failed func() bool) { c.firewallFailed = failed }
+// ForwardAfter makes forwarding wait for the firewall: while the setting has
+// the firewall on and v4 (v6) reports its filter is not in place, no
+// ip_forward = 1 of an interface (ipv6_forwarding = 1 of the box) is written.
+// FORWARD may still be ACCEPT then, and forwarding on would let every
+// interface reach every other. It is set once, before the first converge.
+func (c *Controller) ForwardAfter(v4, v6 func() bool) { c.mayForward4, c.mayForward6 = v4, v6 }
 
-// forwardingHeld reports whether forwarding has to wait for the firewall,
-// logging the interfaces among names that want it on.
-func (c *Controller) forwardingHeld(s *config.Setting, pl *plan, names []string) bool {
-	if !s.Firewall.Enabled || c.firewallFailed == nil || !c.firewallFailed() {
+// held4 reports whether IPv4 forwarding has to wait for the firewall, logging
+// the interfaces among names that want it on.
+func (c *Controller) held4(s *config.Setting, pl *plan, names []string) bool {
+	if !s.Firewall.Enabled || c.mayForward4 == nil || c.mayForward4() {
 		return false
 	}
 	var waiting []string
@@ -246,25 +253,71 @@ func (c *Controller) forwardingHeld(s *config.Setting, pl *plan, names []string)
 	}
 	if len(waiting) > 0 {
 		log.Error().Strs("interfaces", waiting).
-			Msg("netctl: the firewall is enabled and its last update failed; IPv4 forwarding stays as it is until the firewall is in place")
+			Msg("netctl: the firewall is enabled and its IPv4 filter is not in place; IPv4 forwarding stays as it is until it is")
 	}
 	return true
 }
 
-// ConvergeForwarding turns IPv4 forwarding on for the interfaces whose
-// ip_forward is 1. It runs after the firewall step, so forwarding is never
-// on before the firewall's FORWARD policy is in place, and not at all while
-// the firewall's last update failed (ForwardAfter); turning it off is the
-// interface converge's, which comes first.
+// forward6 writes an ipv6_forwarding of 1, unless the firewall is on and its
+// IPv6 filter is not in place. The box's forwarding then stays as it is, on
+// or off.
+func (c *Controller) forward6(s *config.Setting) error {
+	for _, b := range c.box() {
+		if !b.waits() {
+			continue
+		}
+		if s.Firewall.Enabled && c.mayForward6 != nil && !c.mayForward6() {
+			log.Error().
+				Msg("netctl: the firewall is enabled and its IPv6 filter is not in place; [network.kernel] ipv6_forwarding stays as it is until it is")
+			continue
+		}
+		wrote, _, err := c.setConf(b.p, platform.ConfAll, b.v)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return fmt.Errorf("network.kernel.%s: this kernel has no %s", b.key, b.p.File(platform.ConfAll))
+		case err != nil:
+			return fmt.Errorf("network.kernel.%s = %d: %s: %w", b.key, b.v, platform.ConfAll, err)
+		}
+		if wrote {
+			log.Info().Str("param", b.key).Str("file", b.p.File("*")).Int("value", b.v).Int("written", 1).
+				Msg("netctl: kernel parameter from [network.kernel] written")
+		}
+	}
+	return nil
+}
+
+// ConvergeForwarding turns forwarding on: IPv4 for the interfaces whose
+// ip_forward is 1, IPv6 for the box when [network.kernel] ipv6_forwarding is
+// 1. It runs after the firewall step, so forwarding is never on before the
+// firewall's FORWARD policy is in place, and not at all while the filter of
+// that family is not (ForwardAfter); turning it off is the interface
+// converge's and the kernel parameters', which come first.
 //
 // An interface whose device is not there is skipped: the interface converge
-// has failed it, or, at startup, logged it.
+// has failed it, or, at startup, logged it. [network.kernel] is the params
+// file's, so what fails there is logged, and never refuses a change;
+// ReconcileForwarding returns it.
 func (c *Controller) ConvergeForwarding(ctx context.Context, s *config.Setting) error {
+	err4, err6 := c.convergeForwarding(ctx, s)
+	if err6 != nil {
+		log.Error().Err(err6).Msg("netctl: IPv6 forwarding from [network.kernel] could not be written; the change goes ahead")
+	}
+	return err4
+}
+
+// ReconcileForwarding is ConvergeForwarding for the startup converge, where a
+// failure of either keeps the setting from counting as converged.
+func (c *Controller) ReconcileForwarding(ctx context.Context, s *config.Setting) error {
+	return errors.Join(c.convergeForwarding(ctx, s))
+}
+
+func (c *Controller) convergeForwarding(ctx context.Context, s *config.Setting) (err4, err6 error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	err6 = c.forward6(s)
 	pl := newPlan(c.p, s)
-	if c.forwardingHeld(s, pl, sortedKeys(pl.members)) {
-		return nil
+	if c.held4(s, pl, sortedKeys(pl.members)) {
+		return nil, err6
 	}
 	var errs []error
 	for _, m := range pl.ordered() {
@@ -272,12 +325,12 @@ func (c *Controller) ConvergeForwarding(ctx context.Context, s *config.Setting) 
 			continue
 		}
 		mp := memberParam{"ip_forward", platform.IPv4Forwarding, m.want.IPForward}
-		err := c.setMemberConf(m, mp, !restoring(ctx))
+		err := c.setMemberConf(m, mp, !platform.IsRestoring(ctx))
 		if err != nil && !errors.Is(err, ErrNotPresent) && !errors.Is(err, fs.ErrNotExist) {
 			errs = append(errs, err)
 		}
 	}
-	return errors.Join(errs...)
+	return errors.Join(errs...), err6
 }
 
 // warnAcceptRA logs the interfaces whose accept_ra = 1 does nothing because

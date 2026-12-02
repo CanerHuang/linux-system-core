@@ -42,23 +42,12 @@ import (
 func (c *Controller) ConvergeInterfaces(ctx context.Context, s *config.Setting) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.converge(s, restoring(ctx), restoring(ctx))
-}
-
-type restoringKey struct{}
-
-// Restoring marks ctx as the converge that puts the host back on the setting
-// it was on before a change failed. That converge is lenient — whatever the
-// old setting names and the host lacks was missing before the change too —
-// and a device it stops managing gets back the addresses and routes it had
-// before the failed change took it on.
-func Restoring(ctx context.Context) context.Context {
-	return context.WithValue(ctx, restoringKey{}, true)
-}
-
-func restoring(ctx context.Context) bool {
-	v, _ := ctx.Value(restoringKey{}).(bool)
-	return v
+	// Putting the host back (platform.Restoring) is lenient — whatever the
+	// old setting names and the host lacks was missing before the change too
+	// — and a device it stops managing gets back the addresses and routes it
+	// had before the failed change took it on.
+	restoring := platform.IsRestoring(ctx)
+	return c.converge(s, restoring, restoring)
 }
 
 // ReconcileInterfaces is ConvergeInterfaces for the startup converge, and is
@@ -162,9 +151,9 @@ func (c *Controller) ConvergeLinks(ctx context.Context, s *config.Setting, names
 	pl := newPlan(c.p, s)
 	c.managed.Store(pl)
 	// The firewall has long been up: forwarding goes on with the rest, unless
-	// its last update failed.
+	// its filter is not in place.
 	only := pl.affected(names)
-	held := c.forwardingHeld(s, pl, sortedKeys(only))
+	held := c.held4(s, pl, sortedKeys(only))
 	r := &run{c: c, pl: pl, lenient: true, only: only, skip: map[string]bool{}, forward: !held}
 	r.topology()
 	r.links()

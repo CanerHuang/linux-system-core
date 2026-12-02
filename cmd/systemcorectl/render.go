@@ -178,6 +178,20 @@ func printFirewall(w io.Writer, fw *api.FirewallState) {
 		state = "on"
 	}
 	fmt.Fprintf(w, "firewall %s (changeable over the API: %s)\n", state, yesNo(fw.GetControl()))
+	fmt.Fprintf(w, "in force %s\n", firewallStateText(fw))
+	if skipped := fw.GetSkipped(); len(skipped) > 0 {
+		rows := make([][]string, len(skipped))
+		for i, sk := range skipped {
+			rows[i] = []string{sk.GetKind(), sk.GetName(), sk.GetFamily(), sk.GetReason()}
+		}
+		table(w, []string{"NOT INSTALLED", "NAME", "FAMILY", "REASON"}, rows)
+	}
+	if lines := otherErrors(fw); len(lines) > 0 {
+		fmt.Fprintf(w, "last error:\n")
+		for _, line := range lines {
+			fmt.Fprintf(w, "  %s\n", line)
+		}
+	}
 	rows := make([][]string, len(fw.GetRules()))
 	for i, r := range fw.GetRules() {
 		port := ""
@@ -234,6 +248,47 @@ func printFirewall(w io.Writer, fw *api.FirewallState) {
 		rows[i] = []string{r.GetName(), yesNo(r.GetEnabled()), r.GetOutInterface(), sourcesText(r.GetSources()), to}
 	}
 	table(w, []string{"NAME", "ENABLED", "OUT", "SOURCES", "TO"}, rows)
+}
+
+// otherErrors is the last error's lines that are not about a rule the table of
+// rules that are not installed has.
+func otherErrors(fw *api.FirewallState) []string {
+	if fw.GetLastError() == "" {
+		return nil
+	}
+	listed := map[string]bool{}
+	for _, sk := range fw.GetSkipped() {
+		listed[fmt.Sprintf("%s: firewall.%s.%s is not installed: %s", sk.GetFamily(), sk.GetKind(), sk.GetName(), sk.GetReason())] = true
+	}
+	return slices.DeleteFunc(strings.Split(fw.GetLastError(), "\n"), func(line string) bool { return listed[line] })
+}
+
+// firewallStateText says what the filter on the host is, which the switch of
+// the setting does not.
+func firewallStateText(fw *api.FirewallState) string {
+	switch fw.GetState() {
+	case "in_place":
+		if fw.GetLastError() != "" {
+			return "yes: policies DROP, but the last apply was not carried through; the chains it did not get to are as they were"
+		}
+		return "yes: policies DROP, every rule of the setting installed"
+	case "partial":
+		text := fmt.Sprintf("partly: policies DROP, %d of the setting's rules not installed", len(fw.GetSkipped()))
+		if len(otherErrors(fw)) > 0 {
+			text += ", and the last apply was not carried through"
+		}
+		return text
+	case "unprotected":
+		return "NO: the firewall is on in the setting, and its filter is not in place"
+	case "off":
+		return "off in the setting"
+	case "":
+		if fw.GetLastError() != "" {
+			return "cannot be confirmed: the last apply failed, and the host could not be asked what its filter is"
+		}
+		return "not known: nothing applied yet, or an older daemon"
+	}
+	return fw.GetState()
 }
 
 // sourcesText is a source or destination list; empty is every address.

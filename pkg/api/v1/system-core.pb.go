@@ -1524,28 +1524,116 @@ func (x *FirewallRuleLimit) GetPorts() []*PortRange {
 	return nil
 }
 
+// FirewallSkippedRule 是設定裡有、主機上沒裝上的一筆規則。IPv4 與 IPv6 分開算，
+// 同一筆規則可能只有一邊沒裝上。
+type FirewallSkippedRule struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Kind          string                 `protobuf:"bytes,1,opt,name=kind,proto3" json:"kind,omitempty"`     // input / forward / dnat / snat
+	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`     // 規則的名稱
+	Family        string                 `protobuf:"bytes,3,opt,name=family,proto3" json:"family,omitempty"` // ipv4 / ipv6
+	Reason        string                 `protobuf:"bytes,4,opt,name=reason,proto3" json:"reason,omitempty"` // 主機拒絕的原因
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FirewallSkippedRule) Reset() {
+	*x = FirewallSkippedRule{}
+	mi := &file_system_core_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FirewallSkippedRule) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FirewallSkippedRule) ProtoMessage() {}
+
+func (x *FirewallSkippedRule) ProtoReflect() protoreflect.Message {
+	mi := &file_system_core_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FirewallSkippedRule.ProtoReflect.Descriptor instead.
+func (*FirewallSkippedRule) Descriptor() ([]byte, []int) {
+	return file_system_core_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *FirewallSkippedRule) GetKind() string {
+	if x != nil {
+		return x.Kind
+	}
+	return ""
+}
+
+func (x *FirewallSkippedRule) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *FirewallSkippedRule) GetFamily() string {
+	if x != nil {
+		return x.Family
+	}
+	return ""
+}
+
+func (x *FirewallSkippedRule) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
 type FirewallState struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// 防火牆功能的總開關。
+	// 防火牆功能的總開關（setting 寫的值）。主機上實際的狀態看 state。
 	Enabled bool `protobuf:"varint,1,opt,name=enabled,proto3" json:"enabled,omitempty"`
 	// 總開關本身是否接受 API 變更（[firewall].control）。
 	Control bool `protobuf:"varint,2,opt,name=control,proto3" json:"control,omitempty"`
 	// 依設定檔的宣告順序排列，也就是規則實際進入鏈的順序。
 	Rules []*FirewallRule `protobuf:"bytes,3,rep,name=rules,proto3" json:"rules,omitempty"`
 	// 依名稱排序。
-	Forwards      []*FirewallForward `protobuf:"bytes,4,rep,name=forwards,proto3" json:"forwards,omitempty"`
-	Dnats         []*FirewallDnat    `protobuf:"bytes,5,rep,name=dnats,proto3" json:"dnats,omitempty"`
-	Snats         []*FirewallSnat    `protobuf:"bytes,6,rep,name=snats,proto3" json:"snats,omitempty"`
-	ForwardLimit  *FirewallRuleLimit `protobuf:"bytes,7,opt,name=forward_limit,json=forwardLimit,proto3" json:"forward_limit,omitempty"`
-	DnatLimit     *FirewallRuleLimit `protobuf:"bytes,8,opt,name=dnat_limit,json=dnatLimit,proto3" json:"dnat_limit,omitempty"`
-	SnatLimit     *FirewallRuleLimit `protobuf:"bytes,9,opt,name=snat_limit,json=snatLimit,proto3" json:"snat_limit,omitempty"`
+	Forwards     []*FirewallForward `protobuf:"bytes,4,rep,name=forwards,proto3" json:"forwards,omitempty"`
+	Dnats        []*FirewallDnat    `protobuf:"bytes,5,rep,name=dnats,proto3" json:"dnats,omitempty"`
+	Snats        []*FirewallSnat    `protobuf:"bytes,6,rep,name=snats,proto3" json:"snats,omitempty"`
+	ForwardLimit *FirewallRuleLimit `protobuf:"bytes,7,opt,name=forward_limit,json=forwardLimit,proto3" json:"forward_limit,omitempty"`
+	DnatLimit    *FirewallRuleLimit `protobuf:"bytes,8,opt,name=dnat_limit,json=dnatLimit,proto3" json:"dnat_limit,omitempty"`
+	SnatLimit    *FirewallRuleLimit `protobuf:"bytes,9,opt,name=snat_limit,json=snatLimit,proto3" json:"snat_limit,omitempty"`
+	// 主機上實際的狀態，每次套用防火牆之後更新：
+	//
+	//	in_place     在位：INPUT 與 FORWARD 的政策是 DROP，鏈也接上了。last_error 是空的時設定
+	//	             裡的規則都裝上了；不是空的時最後一次套用沒有做完，沒做到的鏈維持原本的內容
+	//	partial      部分規則沒裝：政策是 DROP，但 skipped 列出的規則沒裝上。last_error 除了這些
+	//	             規則以外還有別的內容時，最後一次套用另有步驟失敗
+	//	unprotected  沒有保護：設定是開的，但主機上確實沒有過濾（政策不是 DROP 或鏈沒接上）
+	//	off          關閉：設定是關的
+	//
+	// 空 = daemon 還沒套用過；last_error 不是空的時，最後一次套用失敗，又問不到主機現在的過濾
+	// 是什麼（這個 daemon 之前也沒有判斷過），所以不能確認。
+	State string `protobuf:"bytes,10,opt,name=state,proto3" json:"state,omitempty"`
+	// 沒裝上的規則（主機拒絕，或鏈建不起來）。變更之前就已經沒裝上、內容沒有變的規則，
+	// 變更會成功而它還在這裡。
+	Skipped []*FirewallSkippedRule `protobuf:"bytes,11,rep,name=skipped,proto3" json:"skipped,omitempty"`
+	// 最後一次套用的錯誤訊息，一行一個：沒裝上的規則各一行，另有步驟失敗時多出別的行。
+	// 完全成功時是空的。
+	LastError     string `protobuf:"bytes,12,opt,name=last_error,json=lastError,proto3" json:"last_error,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *FirewallState) Reset() {
 	*x = FirewallState{}
-	mi := &file_system_core_proto_msgTypes[19]
+	mi := &file_system_core_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1557,7 +1645,7 @@ func (x *FirewallState) String() string {
 func (*FirewallState) ProtoMessage() {}
 
 func (x *FirewallState) ProtoReflect() protoreflect.Message {
-	mi := &file_system_core_proto_msgTypes[19]
+	mi := &file_system_core_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1570,7 +1658,7 @@ func (x *FirewallState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FirewallState.ProtoReflect.Descriptor instead.
 func (*FirewallState) Descriptor() ([]byte, []int) {
-	return file_system_core_proto_rawDescGZIP(), []int{19}
+	return file_system_core_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *FirewallState) GetEnabled() bool {
@@ -1636,6 +1724,27 @@ func (x *FirewallState) GetSnatLimit() *FirewallRuleLimit {
 	return nil
 }
 
+func (x *FirewallState) GetState() string {
+	if x != nil {
+		return x.State
+	}
+	return ""
+}
+
+func (x *FirewallState) GetSkipped() []*FirewallSkippedRule {
+	if x != nil {
+		return x.Skipped
+	}
+	return nil
+}
+
+func (x *FirewallState) GetLastError() string {
+	if x != nil {
+		return x.LastError
+	}
+	return ""
+}
+
 type FirewallSetRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Enabled       bool                   `protobuf:"varint,1,opt,name=enabled,proto3" json:"enabled,omitempty"`
@@ -1645,7 +1754,7 @@ type FirewallSetRequest struct {
 
 func (x *FirewallSetRequest) Reset() {
 	*x = FirewallSetRequest{}
-	mi := &file_system_core_proto_msgTypes[20]
+	mi := &file_system_core_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1657,7 +1766,7 @@ func (x *FirewallSetRequest) String() string {
 func (*FirewallSetRequest) ProtoMessage() {}
 
 func (x *FirewallSetRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_system_core_proto_msgTypes[20]
+	mi := &file_system_core_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1670,7 +1779,7 @@ func (x *FirewallSetRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FirewallSetRequest.ProtoReflect.Descriptor instead.
 func (*FirewallSetRequest) Descriptor() ([]byte, []int) {
-	return file_system_core_proto_rawDescGZIP(), []int{20}
+	return file_system_core_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *FirewallSetRequest) GetEnabled() bool {
@@ -1699,7 +1808,7 @@ type FirewallRuleSetRequest struct {
 
 func (x *FirewallRuleSetRequest) Reset() {
 	*x = FirewallRuleSetRequest{}
-	mi := &file_system_core_proto_msgTypes[21]
+	mi := &file_system_core_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1711,7 +1820,7 @@ func (x *FirewallRuleSetRequest) String() string {
 func (*FirewallRuleSetRequest) ProtoMessage() {}
 
 func (x *FirewallRuleSetRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_system_core_proto_msgTypes[21]
+	mi := &file_system_core_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1724,7 +1833,7 @@ func (x *FirewallRuleSetRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FirewallRuleSetRequest.ProtoReflect.Descriptor instead.
 func (*FirewallRuleSetRequest) Descriptor() ([]byte, []int) {
-	return file_system_core_proto_rawDescGZIP(), []int{21}
+	return file_system_core_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *FirewallRuleSetRequest) GetName() string {
@@ -1779,7 +1888,7 @@ type DNSState struct {
 
 func (x *DNSState) Reset() {
 	*x = DNSState{}
-	mi := &file_system_core_proto_msgTypes[22]
+	mi := &file_system_core_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1791,7 +1900,7 @@ func (x *DNSState) String() string {
 func (*DNSState) ProtoMessage() {}
 
 func (x *DNSState) ProtoReflect() protoreflect.Message {
-	mi := &file_system_core_proto_msgTypes[22]
+	mi := &file_system_core_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1804,7 +1913,7 @@ func (x *DNSState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DNSState.ProtoReflect.Descriptor instead.
 func (*DNSState) Descriptor() ([]byte, []int) {
-	return file_system_core_proto_rawDescGZIP(), []int{22}
+	return file_system_core_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *DNSState) GetNameservers() []string {
@@ -1830,7 +1939,7 @@ type HostnameState struct {
 
 func (x *HostnameState) Reset() {
 	*x = HostnameState{}
-	mi := &file_system_core_proto_msgTypes[23]
+	mi := &file_system_core_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1842,7 +1951,7 @@ func (x *HostnameState) String() string {
 func (*HostnameState) ProtoMessage() {}
 
 func (x *HostnameState) ProtoReflect() protoreflect.Message {
-	mi := &file_system_core_proto_msgTypes[23]
+	mi := &file_system_core_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1855,7 +1964,7 @@ func (x *HostnameState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostnameState.ProtoReflect.Descriptor instead.
 func (*HostnameState) Descriptor() ([]byte, []int) {
-	return file_system_core_proto_rawDescGZIP(), []int{23}
+	return file_system_core_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *HostnameState) GetHostname() string {
@@ -1874,7 +1983,7 @@ type TimezoneState struct {
 
 func (x *TimezoneState) Reset() {
 	*x = TimezoneState{}
-	mi := &file_system_core_proto_msgTypes[24]
+	mi := &file_system_core_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1886,7 +1995,7 @@ func (x *TimezoneState) String() string {
 func (*TimezoneState) ProtoMessage() {}
 
 func (x *TimezoneState) ProtoReflect() protoreflect.Message {
-	mi := &file_system_core_proto_msgTypes[24]
+	mi := &file_system_core_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1899,7 +2008,7 @@ func (x *TimezoneState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TimezoneState.ProtoReflect.Descriptor instead.
 func (*TimezoneState) Descriptor() ([]byte, []int) {
-	return file_system_core_proto_rawDescGZIP(), []int{24}
+	return file_system_core_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *TimezoneState) GetTimezone() string {
@@ -1918,7 +2027,7 @@ type TimezoneListResponse struct {
 
 func (x *TimezoneListResponse) Reset() {
 	*x = TimezoneListResponse{}
-	mi := &file_system_core_proto_msgTypes[25]
+	mi := &file_system_core_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1930,7 +2039,7 @@ func (x *TimezoneListResponse) String() string {
 func (*TimezoneListResponse) ProtoMessage() {}
 
 func (x *TimezoneListResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_system_core_proto_msgTypes[25]
+	mi := &file_system_core_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1943,7 +2052,7 @@ func (x *TimezoneListResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TimezoneListResponse.ProtoReflect.Descriptor instead.
 func (*TimezoneListResponse) Descriptor() ([]byte, []int) {
-	return file_system_core_proto_rawDescGZIP(), []int{25}
+	return file_system_core_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *TimezoneListResponse) GetTimezones() []string {
@@ -1963,7 +2072,7 @@ type ServiceRef struct {
 
 func (x *ServiceRef) Reset() {
 	*x = ServiceRef{}
-	mi := &file_system_core_proto_msgTypes[26]
+	mi := &file_system_core_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1975,7 +2084,7 @@ func (x *ServiceRef) String() string {
 func (*ServiceRef) ProtoMessage() {}
 
 func (x *ServiceRef) ProtoReflect() protoreflect.Message {
-	mi := &file_system_core_proto_msgTypes[26]
+	mi := &file_system_core_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1988,7 +2097,7 @@ func (x *ServiceRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServiceRef.ProtoReflect.Descriptor instead.
 func (*ServiceRef) Descriptor() ([]byte, []int) {
-	return file_system_core_proto_rawDescGZIP(), []int{26}
+	return file_system_core_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *ServiceRef) GetName() string {
@@ -2018,7 +2127,7 @@ type ServiceStatus struct {
 
 func (x *ServiceStatus) Reset() {
 	*x = ServiceStatus{}
-	mi := &file_system_core_proto_msgTypes[27]
+	mi := &file_system_core_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2030,7 +2139,7 @@ func (x *ServiceStatus) String() string {
 func (*ServiceStatus) ProtoMessage() {}
 
 func (x *ServiceStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_system_core_proto_msgTypes[27]
+	mi := &file_system_core_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2043,7 +2152,7 @@ func (x *ServiceStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServiceStatus.ProtoReflect.Descriptor instead.
 func (*ServiceStatus) Descriptor() ([]byte, []int) {
-	return file_system_core_proto_rawDescGZIP(), []int{27}
+	return file_system_core_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *ServiceStatus) GetName() string {
@@ -2104,7 +2213,7 @@ type ServiceListResponse struct {
 
 func (x *ServiceListResponse) Reset() {
 	*x = ServiceListResponse{}
-	mi := &file_system_core_proto_msgTypes[28]
+	mi := &file_system_core_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2116,7 +2225,7 @@ func (x *ServiceListResponse) String() string {
 func (*ServiceListResponse) ProtoMessage() {}
 
 func (x *ServiceListResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_system_core_proto_msgTypes[28]
+	mi := &file_system_core_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2129,7 +2238,7 @@ func (x *ServiceListResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServiceListResponse.ProtoReflect.Descriptor instead.
 func (*ServiceListResponse) Descriptor() ([]byte, []int) {
-	return file_system_core_proto_rawDescGZIP(), []int{28}
+	return file_system_core_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *ServiceListResponse) GetServices() []*ServiceStatus {
@@ -2156,7 +2265,7 @@ type VarSpec struct {
 
 func (x *VarSpec) Reset() {
 	*x = VarSpec{}
-	mi := &file_system_core_proto_msgTypes[29]
+	mi := &file_system_core_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2168,7 +2277,7 @@ func (x *VarSpec) String() string {
 func (*VarSpec) ProtoMessage() {}
 
 func (x *VarSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_system_core_proto_msgTypes[29]
+	mi := &file_system_core_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2181,7 +2290,7 @@ func (x *VarSpec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VarSpec.ProtoReflect.Descriptor instead.
 func (*VarSpec) Descriptor() ([]byte, []int) {
-	return file_system_core_proto_rawDescGZIP(), []int{29}
+	return file_system_core_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *VarSpec) GetType() string {
@@ -2233,7 +2342,7 @@ type ServiceConfig struct {
 
 func (x *ServiceConfig) Reset() {
 	*x = ServiceConfig{}
-	mi := &file_system_core_proto_msgTypes[30]
+	mi := &file_system_core_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2245,7 +2354,7 @@ func (x *ServiceConfig) String() string {
 func (*ServiceConfig) ProtoMessage() {}
 
 func (x *ServiceConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_system_core_proto_msgTypes[30]
+	mi := &file_system_core_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2258,7 +2367,7 @@ func (x *ServiceConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServiceConfig.ProtoReflect.Descriptor instead.
 func (*ServiceConfig) Descriptor() ([]byte, []int) {
-	return file_system_core_proto_rawDescGZIP(), []int{30}
+	return file_system_core_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *ServiceConfig) GetName() string {
@@ -2293,7 +2402,7 @@ type ServiceConfigSetRequest struct {
 
 func (x *ServiceConfigSetRequest) Reset() {
 	*x = ServiceConfigSetRequest{}
-	mi := &file_system_core_proto_msgTypes[31]
+	mi := &file_system_core_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2305,7 +2414,7 @@ func (x *ServiceConfigSetRequest) String() string {
 func (*ServiceConfigSetRequest) ProtoMessage() {}
 
 func (x *ServiceConfigSetRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_system_core_proto_msgTypes[31]
+	mi := &file_system_core_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2318,7 +2427,7 @@ func (x *ServiceConfigSetRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServiceConfigSetRequest.ProtoReflect.Descriptor instead.
 func (*ServiceConfigSetRequest) Descriptor() ([]byte, []int) {
-	return file_system_core_proto_rawDescGZIP(), []int{31}
+	return file_system_core_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *ServiceConfigSetRequest) GetName() string {
@@ -2345,7 +2454,7 @@ type CPUUsage struct {
 
 func (x *CPUUsage) Reset() {
 	*x = CPUUsage{}
-	mi := &file_system_core_proto_msgTypes[32]
+	mi := &file_system_core_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2357,7 +2466,7 @@ func (x *CPUUsage) String() string {
 func (*CPUUsage) ProtoMessage() {}
 
 func (x *CPUUsage) ProtoReflect() protoreflect.Message {
-	mi := &file_system_core_proto_msgTypes[32]
+	mi := &file_system_core_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2370,7 +2479,7 @@ func (x *CPUUsage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CPUUsage.ProtoReflect.Descriptor instead.
 func (*CPUUsage) Descriptor() ([]byte, []int) {
-	return file_system_core_proto_rawDescGZIP(), []int{32}
+	return file_system_core_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *CPUUsage) GetAvgPercent() float64 {
@@ -2399,7 +2508,7 @@ type MemoryUsage struct {
 
 func (x *MemoryUsage) Reset() {
 	*x = MemoryUsage{}
-	mi := &file_system_core_proto_msgTypes[33]
+	mi := &file_system_core_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2411,7 +2520,7 @@ func (x *MemoryUsage) String() string {
 func (*MemoryUsage) ProtoMessage() {}
 
 func (x *MemoryUsage) ProtoReflect() protoreflect.Message {
-	mi := &file_system_core_proto_msgTypes[33]
+	mi := &file_system_core_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2424,7 +2533,7 @@ func (x *MemoryUsage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MemoryUsage.ProtoReflect.Descriptor instead.
 func (*MemoryUsage) Descriptor() ([]byte, []int) {
-	return file_system_core_proto_rawDescGZIP(), []int{33}
+	return file_system_core_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *MemoryUsage) GetTotalBytes() uint64 {
@@ -2473,7 +2582,7 @@ type DiskUsage struct {
 
 func (x *DiskUsage) Reset() {
 	*x = DiskUsage{}
-	mi := &file_system_core_proto_msgTypes[34]
+	mi := &file_system_core_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2485,7 +2594,7 @@ func (x *DiskUsage) String() string {
 func (*DiskUsage) ProtoMessage() {}
 
 func (x *DiskUsage) ProtoReflect() protoreflect.Message {
-	mi := &file_system_core_proto_msgTypes[34]
+	mi := &file_system_core_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2498,7 +2607,7 @@ func (x *DiskUsage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DiskUsage.ProtoReflect.Descriptor instead.
 func (*DiskUsage) Descriptor() ([]byte, []int) {
-	return file_system_core_proto_rawDescGZIP(), []int{34}
+	return file_system_core_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *DiskUsage) GetMount() string {
@@ -2549,7 +2658,7 @@ type ResourceSnapshot struct {
 
 func (x *ResourceSnapshot) Reset() {
 	*x = ResourceSnapshot{}
-	mi := &file_system_core_proto_msgTypes[35]
+	mi := &file_system_core_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2561,7 +2670,7 @@ func (x *ResourceSnapshot) String() string {
 func (*ResourceSnapshot) ProtoMessage() {}
 
 func (x *ResourceSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_system_core_proto_msgTypes[35]
+	mi := &file_system_core_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2574,7 +2683,7 @@ func (x *ResourceSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResourceSnapshot.ProtoReflect.Descriptor instead.
 func (*ResourceSnapshot) Descriptor() ([]byte, []int) {
-	return file_system_core_proto_rawDescGZIP(), []int{35}
+	return file_system_core_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *ResourceSnapshot) GetCpu() *CPUUsage {
@@ -2622,7 +2731,7 @@ type ConfigBlob struct {
 
 func (x *ConfigBlob) Reset() {
 	*x = ConfigBlob{}
-	mi := &file_system_core_proto_msgTypes[36]
+	mi := &file_system_core_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2634,7 +2743,7 @@ func (x *ConfigBlob) String() string {
 func (*ConfigBlob) ProtoMessage() {}
 
 func (x *ConfigBlob) ProtoReflect() protoreflect.Message {
-	mi := &file_system_core_proto_msgTypes[36]
+	mi := &file_system_core_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2647,7 +2756,7 @@ func (x *ConfigBlob) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConfigBlob.ProtoReflect.Descriptor instead.
 func (*ConfigBlob) Descriptor() ([]byte, []int) {
-	return file_system_core_proto_rawDescGZIP(), []int{36}
+	return file_system_core_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *ConfigBlob) GetContent() []byte {
@@ -2673,7 +2782,7 @@ type ResetAction struct {
 
 func (x *ResetAction) Reset() {
 	*x = ResetAction{}
-	mi := &file_system_core_proto_msgTypes[37]
+	mi := &file_system_core_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2685,7 +2794,7 @@ func (x *ResetAction) String() string {
 func (*ResetAction) ProtoMessage() {}
 
 func (x *ResetAction) ProtoReflect() protoreflect.Message {
-	mi := &file_system_core_proto_msgTypes[37]
+	mi := &file_system_core_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2698,7 +2807,7 @@ func (x *ResetAction) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResetAction.ProtoReflect.Descriptor instead.
 func (*ResetAction) Descriptor() ([]byte, []int) {
-	return file_system_core_proto_rawDescGZIP(), []int{37}
+	return file_system_core_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *ResetAction) GetName() string {
@@ -2738,7 +2847,7 @@ type ResetListResponse struct {
 
 func (x *ResetListResponse) Reset() {
 	*x = ResetListResponse{}
-	mi := &file_system_core_proto_msgTypes[38]
+	mi := &file_system_core_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2750,7 +2859,7 @@ func (x *ResetListResponse) String() string {
 func (*ResetListResponse) ProtoMessage() {}
 
 func (x *ResetListResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_system_core_proto_msgTypes[38]
+	mi := &file_system_core_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2763,7 +2872,7 @@ func (x *ResetListResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResetListResponse.ProtoReflect.Descriptor instead.
 func (*ResetListResponse) Descriptor() ([]byte, []int) {
-	return file_system_core_proto_rawDescGZIP(), []int{38}
+	return file_system_core_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *ResetListResponse) GetActions() []*ResetAction {
@@ -2782,7 +2891,7 @@ type ResetRef struct {
 
 func (x *ResetRef) Reset() {
 	*x = ResetRef{}
-	mi := &file_system_core_proto_msgTypes[39]
+	mi := &file_system_core_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2794,7 +2903,7 @@ func (x *ResetRef) String() string {
 func (*ResetRef) ProtoMessage() {}
 
 func (x *ResetRef) ProtoReflect() protoreflect.Message {
-	mi := &file_system_core_proto_msgTypes[39]
+	mi := &file_system_core_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2807,7 +2916,7 @@ func (x *ResetRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResetRef.ProtoReflect.Descriptor instead.
 func (*ResetRef) Descriptor() ([]byte, []int) {
-	return file_system_core_proto_rawDescGZIP(), []int{39}
+	return file_system_core_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *ResetRef) GetName() string {
@@ -2828,7 +2937,7 @@ type VersionInfo struct {
 
 func (x *VersionInfo) Reset() {
 	*x = VersionInfo{}
-	mi := &file_system_core_proto_msgTypes[40]
+	mi := &file_system_core_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2840,7 +2949,7 @@ func (x *VersionInfo) String() string {
 func (*VersionInfo) ProtoMessage() {}
 
 func (x *VersionInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_system_core_proto_msgTypes[40]
+	mi := &file_system_core_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2853,7 +2962,7 @@ func (x *VersionInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VersionInfo.ProtoReflect.Descriptor instead.
 func (*VersionInfo) Descriptor() ([]byte, []int) {
-	return file_system_core_proto_rawDescGZIP(), []int{40}
+	return file_system_core_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *VersionInfo) GetVersion() string {
@@ -3016,7 +3125,12 @@ const file_system_core_proto_rawDesc = "" +
 	"\n" +
 	"interfaces\x18\x03 \x03(\tR\n" +
 	"interfaces\x122\n" +
-	"\x05ports\x18\x04 \x03(\v2\x1c.systemcore.api.v1.PortRangeR\x05ports\"\xfd\x03\n" +
+	"\x05ports\x18\x04 \x03(\v2\x1c.systemcore.api.v1.PortRangeR\x05ports\"m\n" +
+	"\x13FirewallSkippedRule\x12\x12\n" +
+	"\x04kind\x18\x01 \x01(\tR\x04kind\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12\x16\n" +
+	"\x06family\x18\x03 \x01(\tR\x06family\x12\x16\n" +
+	"\x06reason\x18\x04 \x01(\tR\x06reason\"\xf4\x04\n" +
 	"\rFirewallState\x12\x18\n" +
 	"\aenabled\x18\x01 \x01(\bR\aenabled\x12\x18\n" +
 	"\acontrol\x18\x02 \x01(\bR\acontrol\x125\n" +
@@ -3028,7 +3142,12 @@ const file_system_core_proto_rawDesc = "" +
 	"\n" +
 	"dnat_limit\x18\b \x01(\v2$.systemcore.api.v1.FirewallRuleLimitR\tdnatLimit\x12C\n" +
 	"\n" +
-	"snat_limit\x18\t \x01(\v2$.systemcore.api.v1.FirewallRuleLimitR\tsnatLimit\".\n" +
+	"snat_limit\x18\t \x01(\v2$.systemcore.api.v1.FirewallRuleLimitR\tsnatLimit\x12\x14\n" +
+	"\x05state\x18\n" +
+	" \x01(\tR\x05state\x12@\n" +
+	"\askipped\x18\v \x03(\v2&.systemcore.api.v1.FirewallSkippedRuleR\askipped\x12\x1d\n" +
+	"\n" +
+	"last_error\x18\f \x01(\tR\tlastError\".\n" +
 	"\x12FirewallSetRequest\x12\x18\n" +
 	"\aenabled\x18\x01 \x01(\bR\aenabled\"\xaf\x01\n" +
 	"\x16FirewallRuleSetRequest\x12\x12\n" +
@@ -3191,7 +3310,7 @@ func file_system_core_proto_rawDescGZIP() []byte {
 	return file_system_core_proto_rawDescData
 }
 
-var file_system_core_proto_msgTypes = make([]protoimpl.MessageInfo, 44)
+var file_system_core_proto_msgTypes = make([]protoimpl.MessageInfo, 45)
 var file_system_core_proto_goTypes = []any{
 	(*SystemState)(nil),                      // 0: systemcore.api.v1.SystemState
 	(*NetworkInterface)(nil),                 // 1: systemcore.api.v1.NetworkInterface
@@ -3212,42 +3331,43 @@ var file_system_core_proto_goTypes = []any{
 	(*FirewallSnat)(nil),                     // 16: systemcore.api.v1.FirewallSnat
 	(*FirewallRuleRef)(nil),                  // 17: systemcore.api.v1.FirewallRuleRef
 	(*FirewallRuleLimit)(nil),                // 18: systemcore.api.v1.FirewallRuleLimit
-	(*FirewallState)(nil),                    // 19: systemcore.api.v1.FirewallState
-	(*FirewallSetRequest)(nil),               // 20: systemcore.api.v1.FirewallSetRequest
-	(*FirewallRuleSetRequest)(nil),           // 21: systemcore.api.v1.FirewallRuleSetRequest
-	(*DNSState)(nil),                         // 22: systemcore.api.v1.DNSState
-	(*HostnameState)(nil),                    // 23: systemcore.api.v1.HostnameState
-	(*TimezoneState)(nil),                    // 24: systemcore.api.v1.TimezoneState
-	(*TimezoneListResponse)(nil),             // 25: systemcore.api.v1.TimezoneListResponse
-	(*ServiceRef)(nil),                       // 26: systemcore.api.v1.ServiceRef
-	(*ServiceStatus)(nil),                    // 27: systemcore.api.v1.ServiceStatus
-	(*ServiceListResponse)(nil),              // 28: systemcore.api.v1.ServiceListResponse
-	(*VarSpec)(nil),                          // 29: systemcore.api.v1.VarSpec
-	(*ServiceConfig)(nil),                    // 30: systemcore.api.v1.ServiceConfig
-	(*ServiceConfigSetRequest)(nil),          // 31: systemcore.api.v1.ServiceConfigSetRequest
-	(*CPUUsage)(nil),                         // 32: systemcore.api.v1.CPUUsage
-	(*MemoryUsage)(nil),                      // 33: systemcore.api.v1.MemoryUsage
-	(*DiskUsage)(nil),                        // 34: systemcore.api.v1.DiskUsage
-	(*ResourceSnapshot)(nil),                 // 35: systemcore.api.v1.ResourceSnapshot
-	(*ConfigBlob)(nil),                       // 36: systemcore.api.v1.ConfigBlob
-	(*ResetAction)(nil),                      // 37: systemcore.api.v1.ResetAction
-	(*ResetListResponse)(nil),                // 38: systemcore.api.v1.ResetListResponse
-	(*ResetRef)(nil),                         // 39: systemcore.api.v1.ResetRef
-	(*VersionInfo)(nil),                      // 40: systemcore.api.v1.VersionInfo
-	nil,                                      // 41: systemcore.api.v1.ServiceConfig.VarsEntry
-	nil,                                      // 42: systemcore.api.v1.ServiceConfig.SpecsEntry
-	nil,                                      // 43: systemcore.api.v1.ServiceConfigSetRequest.VarsEntry
-	(*timestamppb.Timestamp)(nil),            // 44: google.protobuf.Timestamp
-	(*emptypb.Empty)(nil),                    // 45: google.protobuf.Empty
+	(*FirewallSkippedRule)(nil),              // 19: systemcore.api.v1.FirewallSkippedRule
+	(*FirewallState)(nil),                    // 20: systemcore.api.v1.FirewallState
+	(*FirewallSetRequest)(nil),               // 21: systemcore.api.v1.FirewallSetRequest
+	(*FirewallRuleSetRequest)(nil),           // 22: systemcore.api.v1.FirewallRuleSetRequest
+	(*DNSState)(nil),                         // 23: systemcore.api.v1.DNSState
+	(*HostnameState)(nil),                    // 24: systemcore.api.v1.HostnameState
+	(*TimezoneState)(nil),                    // 25: systemcore.api.v1.TimezoneState
+	(*TimezoneListResponse)(nil),             // 26: systemcore.api.v1.TimezoneListResponse
+	(*ServiceRef)(nil),                       // 27: systemcore.api.v1.ServiceRef
+	(*ServiceStatus)(nil),                    // 28: systemcore.api.v1.ServiceStatus
+	(*ServiceListResponse)(nil),              // 29: systemcore.api.v1.ServiceListResponse
+	(*VarSpec)(nil),                          // 30: systemcore.api.v1.VarSpec
+	(*ServiceConfig)(nil),                    // 31: systemcore.api.v1.ServiceConfig
+	(*ServiceConfigSetRequest)(nil),          // 32: systemcore.api.v1.ServiceConfigSetRequest
+	(*CPUUsage)(nil),                         // 33: systemcore.api.v1.CPUUsage
+	(*MemoryUsage)(nil),                      // 34: systemcore.api.v1.MemoryUsage
+	(*DiskUsage)(nil),                        // 35: systemcore.api.v1.DiskUsage
+	(*ResourceSnapshot)(nil),                 // 36: systemcore.api.v1.ResourceSnapshot
+	(*ConfigBlob)(nil),                       // 37: systemcore.api.v1.ConfigBlob
+	(*ResetAction)(nil),                      // 38: systemcore.api.v1.ResetAction
+	(*ResetListResponse)(nil),                // 39: systemcore.api.v1.ResetListResponse
+	(*ResetRef)(nil),                         // 40: systemcore.api.v1.ResetRef
+	(*VersionInfo)(nil),                      // 41: systemcore.api.v1.VersionInfo
+	nil,                                      // 42: systemcore.api.v1.ServiceConfig.VarsEntry
+	nil,                                      // 43: systemcore.api.v1.ServiceConfig.SpecsEntry
+	nil,                                      // 44: systemcore.api.v1.ServiceConfigSetRequest.VarsEntry
+	(*timestamppb.Timestamp)(nil),            // 45: google.protobuf.Timestamp
+	(*emptypb.Empty)(nil),                    // 46: google.protobuf.Empty
 }
 var file_system_core_proto_depIdxs = []int32{
 	1,  // 0: systemcore.api.v1.SystemState.interfaces:type_name -> systemcore.api.v1.NetworkInterface
 	9,  // 1: systemcore.api.v1.SystemState.routes:type_name -> systemcore.api.v1.Route
-	19, // 2: systemcore.api.v1.SystemState.firewall:type_name -> systemcore.api.v1.FirewallState
-	22, // 3: systemcore.api.v1.SystemState.dns:type_name -> systemcore.api.v1.DNSState
-	23, // 4: systemcore.api.v1.SystemState.hostname:type_name -> systemcore.api.v1.HostnameState
-	24, // 5: systemcore.api.v1.SystemState.timezone:type_name -> systemcore.api.v1.TimezoneState
-	27, // 6: systemcore.api.v1.SystemState.services:type_name -> systemcore.api.v1.ServiceStatus
+	20, // 2: systemcore.api.v1.SystemState.firewall:type_name -> systemcore.api.v1.FirewallState
+	23, // 3: systemcore.api.v1.SystemState.dns:type_name -> systemcore.api.v1.DNSState
+	24, // 4: systemcore.api.v1.SystemState.hostname:type_name -> systemcore.api.v1.HostnameState
+	25, // 5: systemcore.api.v1.SystemState.timezone:type_name -> systemcore.api.v1.TimezoneState
+	28, // 6: systemcore.api.v1.SystemState.services:type_name -> systemcore.api.v1.ServiceStatus
 	1,  // 7: systemcore.api.v1.NetworkState.interfaces:type_name -> systemcore.api.v1.NetworkInterface
 	3,  // 8: systemcore.api.v1.NetworkState.limits:type_name -> systemcore.api.v1.NetworkLimits
 	4,  // 9: systemcore.api.v1.NetworkLimits.vlan:type_name -> systemcore.api.v1.NetworkKindLimit
@@ -3263,112 +3383,113 @@ var file_system_core_proto_depIdxs = []int32{
 	18, // 19: systemcore.api.v1.FirewallState.forward_limit:type_name -> systemcore.api.v1.FirewallRuleLimit
 	18, // 20: systemcore.api.v1.FirewallState.dnat_limit:type_name -> systemcore.api.v1.FirewallRuleLimit
 	18, // 21: systemcore.api.v1.FirewallState.snat_limit:type_name -> systemcore.api.v1.FirewallRuleLimit
-	44, // 22: systemcore.api.v1.ServiceStatus.at:type_name -> google.protobuf.Timestamp
-	27, // 23: systemcore.api.v1.ServiceListResponse.services:type_name -> systemcore.api.v1.ServiceStatus
-	41, // 24: systemcore.api.v1.ServiceConfig.vars:type_name -> systemcore.api.v1.ServiceConfig.VarsEntry
-	42, // 25: systemcore.api.v1.ServiceConfig.specs:type_name -> systemcore.api.v1.ServiceConfig.SpecsEntry
-	43, // 26: systemcore.api.v1.ServiceConfigSetRequest.vars:type_name -> systemcore.api.v1.ServiceConfigSetRequest.VarsEntry
-	32, // 27: systemcore.api.v1.ResourceSnapshot.cpu:type_name -> systemcore.api.v1.CPUUsage
-	33, // 28: systemcore.api.v1.ResourceSnapshot.memory:type_name -> systemcore.api.v1.MemoryUsage
-	34, // 29: systemcore.api.v1.ResourceSnapshot.disks:type_name -> systemcore.api.v1.DiskUsage
-	44, // 30: systemcore.api.v1.ResourceSnapshot.at:type_name -> google.protobuf.Timestamp
-	37, // 31: systemcore.api.v1.ResetListResponse.actions:type_name -> systemcore.api.v1.ResetAction
-	29, // 32: systemcore.api.v1.ServiceConfig.SpecsEntry.value:type_name -> systemcore.api.v1.VarSpec
-	45, // 33: systemcore.api.v1.SystemCoreAPI.SystemStateGet:input_type -> google.protobuf.Empty
-	45, // 34: systemcore.api.v1.SystemCoreAPI.NetworkGet:input_type -> google.protobuf.Empty
-	8,  // 35: systemcore.api.v1.SystemCoreAPI.NetworkSet:input_type -> systemcore.api.v1.NetworkSetRequest
-	5,  // 36: systemcore.api.v1.SystemCoreAPI.NetworkInterfaceSet:input_type -> systemcore.api.v1.NetworkInterfaceSetRequest
-	6,  // 37: systemcore.api.v1.SystemCoreAPI.NetworkInterfaceDelete:input_type -> systemcore.api.v1.NetworkInterfaceRef
-	6,  // 38: systemcore.api.v1.SystemCoreAPI.NetworkInterfaceDisable:input_type -> systemcore.api.v1.NetworkInterfaceRef
-	6,  // 39: systemcore.api.v1.SystemCoreAPI.NetworkInterfaceEnable:input_type -> systemcore.api.v1.NetworkInterfaceRef
-	7,  // 40: systemcore.api.v1.SystemCoreAPI.NetworkInterfaceKernelSet:input_type -> systemcore.api.v1.NetworkInterfaceKernelSetRequest
-	45, // 41: systemcore.api.v1.SystemCoreAPI.NetworkStateStream:input_type -> google.protobuf.Empty
-	45, // 42: systemcore.api.v1.SystemCoreAPI.RouteList:input_type -> google.protobuf.Empty
-	11, // 43: systemcore.api.v1.SystemCoreAPI.RouteSet:input_type -> systemcore.api.v1.RouteSetRequest
-	45, // 44: systemcore.api.v1.SystemCoreAPI.FirewallGet:input_type -> google.protobuf.Empty
-	20, // 45: systemcore.api.v1.SystemCoreAPI.FirewallSet:input_type -> systemcore.api.v1.FirewallSetRequest
-	21, // 46: systemcore.api.v1.SystemCoreAPI.FirewallRuleSet:input_type -> systemcore.api.v1.FirewallRuleSetRequest
-	14, // 47: systemcore.api.v1.SystemCoreAPI.FirewallForwardSet:input_type -> systemcore.api.v1.FirewallForward
-	17, // 48: systemcore.api.v1.SystemCoreAPI.FirewallForwardDelete:input_type -> systemcore.api.v1.FirewallRuleRef
-	15, // 49: systemcore.api.v1.SystemCoreAPI.FirewallDnatSet:input_type -> systemcore.api.v1.FirewallDnat
-	17, // 50: systemcore.api.v1.SystemCoreAPI.FirewallDnatDelete:input_type -> systemcore.api.v1.FirewallRuleRef
-	16, // 51: systemcore.api.v1.SystemCoreAPI.FirewallSnatSet:input_type -> systemcore.api.v1.FirewallSnat
-	17, // 52: systemcore.api.v1.SystemCoreAPI.FirewallSnatDelete:input_type -> systemcore.api.v1.FirewallRuleRef
-	45, // 53: systemcore.api.v1.SystemCoreAPI.DNSGet:input_type -> google.protobuf.Empty
-	22, // 54: systemcore.api.v1.SystemCoreAPI.DNSSet:input_type -> systemcore.api.v1.DNSState
-	45, // 55: systemcore.api.v1.SystemCoreAPI.HostnameGet:input_type -> google.protobuf.Empty
-	23, // 56: systemcore.api.v1.SystemCoreAPI.HostnameSet:input_type -> systemcore.api.v1.HostnameState
-	45, // 57: systemcore.api.v1.SystemCoreAPI.TimezoneGet:input_type -> google.protobuf.Empty
-	24, // 58: systemcore.api.v1.SystemCoreAPI.TimezoneSet:input_type -> systemcore.api.v1.TimezoneState
-	45, // 59: systemcore.api.v1.SystemCoreAPI.TimezoneList:input_type -> google.protobuf.Empty
-	45, // 60: systemcore.api.v1.SystemCoreAPI.ServiceList:input_type -> google.protobuf.Empty
-	26, // 61: systemcore.api.v1.SystemCoreAPI.ServiceStart:input_type -> systemcore.api.v1.ServiceRef
-	26, // 62: systemcore.api.v1.SystemCoreAPI.ServiceStop:input_type -> systemcore.api.v1.ServiceRef
-	26, // 63: systemcore.api.v1.SystemCoreAPI.ServiceRestart:input_type -> systemcore.api.v1.ServiceRef
-	26, // 64: systemcore.api.v1.SystemCoreAPI.ServiceConfigGet:input_type -> systemcore.api.v1.ServiceRef
-	31, // 65: systemcore.api.v1.SystemCoreAPI.ServiceConfigSet:input_type -> systemcore.api.v1.ServiceConfigSetRequest
-	45, // 66: systemcore.api.v1.SystemCoreAPI.MonitorResource:input_type -> google.protobuf.Empty
-	45, // 67: systemcore.api.v1.SystemCoreAPI.MonitorResourceStream:input_type -> google.protobuf.Empty
-	45, // 68: systemcore.api.v1.SystemCoreAPI.ServiceListStream:input_type -> google.protobuf.Empty
-	45, // 69: systemcore.api.v1.SystemCoreAPI.ConfigExport:input_type -> google.protobuf.Empty
-	36, // 70: systemcore.api.v1.SystemCoreAPI.ConfigValidate:input_type -> systemcore.api.v1.ConfigBlob
-	36, // 71: systemcore.api.v1.SystemCoreAPI.ConfigImport:input_type -> systemcore.api.v1.ConfigBlob
-	45, // 72: systemcore.api.v1.SystemCoreAPI.ConfigResetToDefault:input_type -> google.protobuf.Empty
-	45, // 73: systemcore.api.v1.SystemCoreAPI.ResetList:input_type -> google.protobuf.Empty
-	39, // 74: systemcore.api.v1.SystemCoreAPI.ResetRun:input_type -> systemcore.api.v1.ResetRef
-	45, // 75: systemcore.api.v1.SystemCoreAPI.SystemReboot:input_type -> google.protobuf.Empty
-	45, // 76: systemcore.api.v1.SystemCoreAPI.SystemPoweroff:input_type -> google.protobuf.Empty
-	45, // 77: systemcore.api.v1.SystemCoreAPI.VersionGet:input_type -> google.protobuf.Empty
-	0,  // 78: systemcore.api.v1.SystemCoreAPI.SystemStateGet:output_type -> systemcore.api.v1.SystemState
-	2,  // 79: systemcore.api.v1.SystemCoreAPI.NetworkGet:output_type -> systemcore.api.v1.NetworkState
-	2,  // 80: systemcore.api.v1.SystemCoreAPI.NetworkSet:output_type -> systemcore.api.v1.NetworkState
-	2,  // 81: systemcore.api.v1.SystemCoreAPI.NetworkInterfaceSet:output_type -> systemcore.api.v1.NetworkState
-	2,  // 82: systemcore.api.v1.SystemCoreAPI.NetworkInterfaceDelete:output_type -> systemcore.api.v1.NetworkState
-	2,  // 83: systemcore.api.v1.SystemCoreAPI.NetworkInterfaceDisable:output_type -> systemcore.api.v1.NetworkState
-	2,  // 84: systemcore.api.v1.SystemCoreAPI.NetworkInterfaceEnable:output_type -> systemcore.api.v1.NetworkState
-	2,  // 85: systemcore.api.v1.SystemCoreAPI.NetworkInterfaceKernelSet:output_type -> systemcore.api.v1.NetworkState
-	2,  // 86: systemcore.api.v1.SystemCoreAPI.NetworkStateStream:output_type -> systemcore.api.v1.NetworkState
-	10, // 87: systemcore.api.v1.SystemCoreAPI.RouteList:output_type -> systemcore.api.v1.RouteListResponse
-	10, // 88: systemcore.api.v1.SystemCoreAPI.RouteSet:output_type -> systemcore.api.v1.RouteListResponse
-	19, // 89: systemcore.api.v1.SystemCoreAPI.FirewallGet:output_type -> systemcore.api.v1.FirewallState
-	19, // 90: systemcore.api.v1.SystemCoreAPI.FirewallSet:output_type -> systemcore.api.v1.FirewallState
-	19, // 91: systemcore.api.v1.SystemCoreAPI.FirewallRuleSet:output_type -> systemcore.api.v1.FirewallState
-	19, // 92: systemcore.api.v1.SystemCoreAPI.FirewallForwardSet:output_type -> systemcore.api.v1.FirewallState
-	19, // 93: systemcore.api.v1.SystemCoreAPI.FirewallForwardDelete:output_type -> systemcore.api.v1.FirewallState
-	19, // 94: systemcore.api.v1.SystemCoreAPI.FirewallDnatSet:output_type -> systemcore.api.v1.FirewallState
-	19, // 95: systemcore.api.v1.SystemCoreAPI.FirewallDnatDelete:output_type -> systemcore.api.v1.FirewallState
-	19, // 96: systemcore.api.v1.SystemCoreAPI.FirewallSnatSet:output_type -> systemcore.api.v1.FirewallState
-	19, // 97: systemcore.api.v1.SystemCoreAPI.FirewallSnatDelete:output_type -> systemcore.api.v1.FirewallState
-	22, // 98: systemcore.api.v1.SystemCoreAPI.DNSGet:output_type -> systemcore.api.v1.DNSState
-	22, // 99: systemcore.api.v1.SystemCoreAPI.DNSSet:output_type -> systemcore.api.v1.DNSState
-	23, // 100: systemcore.api.v1.SystemCoreAPI.HostnameGet:output_type -> systemcore.api.v1.HostnameState
-	23, // 101: systemcore.api.v1.SystemCoreAPI.HostnameSet:output_type -> systemcore.api.v1.HostnameState
-	24, // 102: systemcore.api.v1.SystemCoreAPI.TimezoneGet:output_type -> systemcore.api.v1.TimezoneState
-	24, // 103: systemcore.api.v1.SystemCoreAPI.TimezoneSet:output_type -> systemcore.api.v1.TimezoneState
-	25, // 104: systemcore.api.v1.SystemCoreAPI.TimezoneList:output_type -> systemcore.api.v1.TimezoneListResponse
-	28, // 105: systemcore.api.v1.SystemCoreAPI.ServiceList:output_type -> systemcore.api.v1.ServiceListResponse
-	27, // 106: systemcore.api.v1.SystemCoreAPI.ServiceStart:output_type -> systemcore.api.v1.ServiceStatus
-	27, // 107: systemcore.api.v1.SystemCoreAPI.ServiceStop:output_type -> systemcore.api.v1.ServiceStatus
-	27, // 108: systemcore.api.v1.SystemCoreAPI.ServiceRestart:output_type -> systemcore.api.v1.ServiceStatus
-	30, // 109: systemcore.api.v1.SystemCoreAPI.ServiceConfigGet:output_type -> systemcore.api.v1.ServiceConfig
-	30, // 110: systemcore.api.v1.SystemCoreAPI.ServiceConfigSet:output_type -> systemcore.api.v1.ServiceConfig
-	35, // 111: systemcore.api.v1.SystemCoreAPI.MonitorResource:output_type -> systemcore.api.v1.ResourceSnapshot
-	35, // 112: systemcore.api.v1.SystemCoreAPI.MonitorResourceStream:output_type -> systemcore.api.v1.ResourceSnapshot
-	28, // 113: systemcore.api.v1.SystemCoreAPI.ServiceListStream:output_type -> systemcore.api.v1.ServiceListResponse
-	36, // 114: systemcore.api.v1.SystemCoreAPI.ConfigExport:output_type -> systemcore.api.v1.ConfigBlob
-	45, // 115: systemcore.api.v1.SystemCoreAPI.ConfigValidate:output_type -> google.protobuf.Empty
-	45, // 116: systemcore.api.v1.SystemCoreAPI.ConfigImport:output_type -> google.protobuf.Empty
-	45, // 117: systemcore.api.v1.SystemCoreAPI.ConfigResetToDefault:output_type -> google.protobuf.Empty
-	38, // 118: systemcore.api.v1.SystemCoreAPI.ResetList:output_type -> systemcore.api.v1.ResetListResponse
-	45, // 119: systemcore.api.v1.SystemCoreAPI.ResetRun:output_type -> google.protobuf.Empty
-	45, // 120: systemcore.api.v1.SystemCoreAPI.SystemReboot:output_type -> google.protobuf.Empty
-	45, // 121: systemcore.api.v1.SystemCoreAPI.SystemPoweroff:output_type -> google.protobuf.Empty
-	40, // 122: systemcore.api.v1.SystemCoreAPI.VersionGet:output_type -> systemcore.api.v1.VersionInfo
-	78, // [78:123] is the sub-list for method output_type
-	33, // [33:78] is the sub-list for method input_type
-	33, // [33:33] is the sub-list for extension type_name
-	33, // [33:33] is the sub-list for extension extendee
-	0,  // [0:33] is the sub-list for field type_name
+	19, // 22: systemcore.api.v1.FirewallState.skipped:type_name -> systemcore.api.v1.FirewallSkippedRule
+	45, // 23: systemcore.api.v1.ServiceStatus.at:type_name -> google.protobuf.Timestamp
+	28, // 24: systemcore.api.v1.ServiceListResponse.services:type_name -> systemcore.api.v1.ServiceStatus
+	42, // 25: systemcore.api.v1.ServiceConfig.vars:type_name -> systemcore.api.v1.ServiceConfig.VarsEntry
+	43, // 26: systemcore.api.v1.ServiceConfig.specs:type_name -> systemcore.api.v1.ServiceConfig.SpecsEntry
+	44, // 27: systemcore.api.v1.ServiceConfigSetRequest.vars:type_name -> systemcore.api.v1.ServiceConfigSetRequest.VarsEntry
+	33, // 28: systemcore.api.v1.ResourceSnapshot.cpu:type_name -> systemcore.api.v1.CPUUsage
+	34, // 29: systemcore.api.v1.ResourceSnapshot.memory:type_name -> systemcore.api.v1.MemoryUsage
+	35, // 30: systemcore.api.v1.ResourceSnapshot.disks:type_name -> systemcore.api.v1.DiskUsage
+	45, // 31: systemcore.api.v1.ResourceSnapshot.at:type_name -> google.protobuf.Timestamp
+	38, // 32: systemcore.api.v1.ResetListResponse.actions:type_name -> systemcore.api.v1.ResetAction
+	30, // 33: systemcore.api.v1.ServiceConfig.SpecsEntry.value:type_name -> systemcore.api.v1.VarSpec
+	46, // 34: systemcore.api.v1.SystemCoreAPI.SystemStateGet:input_type -> google.protobuf.Empty
+	46, // 35: systemcore.api.v1.SystemCoreAPI.NetworkGet:input_type -> google.protobuf.Empty
+	8,  // 36: systemcore.api.v1.SystemCoreAPI.NetworkSet:input_type -> systemcore.api.v1.NetworkSetRequest
+	5,  // 37: systemcore.api.v1.SystemCoreAPI.NetworkInterfaceSet:input_type -> systemcore.api.v1.NetworkInterfaceSetRequest
+	6,  // 38: systemcore.api.v1.SystemCoreAPI.NetworkInterfaceDelete:input_type -> systemcore.api.v1.NetworkInterfaceRef
+	6,  // 39: systemcore.api.v1.SystemCoreAPI.NetworkInterfaceDisable:input_type -> systemcore.api.v1.NetworkInterfaceRef
+	6,  // 40: systemcore.api.v1.SystemCoreAPI.NetworkInterfaceEnable:input_type -> systemcore.api.v1.NetworkInterfaceRef
+	7,  // 41: systemcore.api.v1.SystemCoreAPI.NetworkInterfaceKernelSet:input_type -> systemcore.api.v1.NetworkInterfaceKernelSetRequest
+	46, // 42: systemcore.api.v1.SystemCoreAPI.NetworkStateStream:input_type -> google.protobuf.Empty
+	46, // 43: systemcore.api.v1.SystemCoreAPI.RouteList:input_type -> google.protobuf.Empty
+	11, // 44: systemcore.api.v1.SystemCoreAPI.RouteSet:input_type -> systemcore.api.v1.RouteSetRequest
+	46, // 45: systemcore.api.v1.SystemCoreAPI.FirewallGet:input_type -> google.protobuf.Empty
+	21, // 46: systemcore.api.v1.SystemCoreAPI.FirewallSet:input_type -> systemcore.api.v1.FirewallSetRequest
+	22, // 47: systemcore.api.v1.SystemCoreAPI.FirewallRuleSet:input_type -> systemcore.api.v1.FirewallRuleSetRequest
+	14, // 48: systemcore.api.v1.SystemCoreAPI.FirewallForwardSet:input_type -> systemcore.api.v1.FirewallForward
+	17, // 49: systemcore.api.v1.SystemCoreAPI.FirewallForwardDelete:input_type -> systemcore.api.v1.FirewallRuleRef
+	15, // 50: systemcore.api.v1.SystemCoreAPI.FirewallDnatSet:input_type -> systemcore.api.v1.FirewallDnat
+	17, // 51: systemcore.api.v1.SystemCoreAPI.FirewallDnatDelete:input_type -> systemcore.api.v1.FirewallRuleRef
+	16, // 52: systemcore.api.v1.SystemCoreAPI.FirewallSnatSet:input_type -> systemcore.api.v1.FirewallSnat
+	17, // 53: systemcore.api.v1.SystemCoreAPI.FirewallSnatDelete:input_type -> systemcore.api.v1.FirewallRuleRef
+	46, // 54: systemcore.api.v1.SystemCoreAPI.DNSGet:input_type -> google.protobuf.Empty
+	23, // 55: systemcore.api.v1.SystemCoreAPI.DNSSet:input_type -> systemcore.api.v1.DNSState
+	46, // 56: systemcore.api.v1.SystemCoreAPI.HostnameGet:input_type -> google.protobuf.Empty
+	24, // 57: systemcore.api.v1.SystemCoreAPI.HostnameSet:input_type -> systemcore.api.v1.HostnameState
+	46, // 58: systemcore.api.v1.SystemCoreAPI.TimezoneGet:input_type -> google.protobuf.Empty
+	25, // 59: systemcore.api.v1.SystemCoreAPI.TimezoneSet:input_type -> systemcore.api.v1.TimezoneState
+	46, // 60: systemcore.api.v1.SystemCoreAPI.TimezoneList:input_type -> google.protobuf.Empty
+	46, // 61: systemcore.api.v1.SystemCoreAPI.ServiceList:input_type -> google.protobuf.Empty
+	27, // 62: systemcore.api.v1.SystemCoreAPI.ServiceStart:input_type -> systemcore.api.v1.ServiceRef
+	27, // 63: systemcore.api.v1.SystemCoreAPI.ServiceStop:input_type -> systemcore.api.v1.ServiceRef
+	27, // 64: systemcore.api.v1.SystemCoreAPI.ServiceRestart:input_type -> systemcore.api.v1.ServiceRef
+	27, // 65: systemcore.api.v1.SystemCoreAPI.ServiceConfigGet:input_type -> systemcore.api.v1.ServiceRef
+	32, // 66: systemcore.api.v1.SystemCoreAPI.ServiceConfigSet:input_type -> systemcore.api.v1.ServiceConfigSetRequest
+	46, // 67: systemcore.api.v1.SystemCoreAPI.MonitorResource:input_type -> google.protobuf.Empty
+	46, // 68: systemcore.api.v1.SystemCoreAPI.MonitorResourceStream:input_type -> google.protobuf.Empty
+	46, // 69: systemcore.api.v1.SystemCoreAPI.ServiceListStream:input_type -> google.protobuf.Empty
+	46, // 70: systemcore.api.v1.SystemCoreAPI.ConfigExport:input_type -> google.protobuf.Empty
+	37, // 71: systemcore.api.v1.SystemCoreAPI.ConfigValidate:input_type -> systemcore.api.v1.ConfigBlob
+	37, // 72: systemcore.api.v1.SystemCoreAPI.ConfigImport:input_type -> systemcore.api.v1.ConfigBlob
+	46, // 73: systemcore.api.v1.SystemCoreAPI.ConfigResetToDefault:input_type -> google.protobuf.Empty
+	46, // 74: systemcore.api.v1.SystemCoreAPI.ResetList:input_type -> google.protobuf.Empty
+	40, // 75: systemcore.api.v1.SystemCoreAPI.ResetRun:input_type -> systemcore.api.v1.ResetRef
+	46, // 76: systemcore.api.v1.SystemCoreAPI.SystemReboot:input_type -> google.protobuf.Empty
+	46, // 77: systemcore.api.v1.SystemCoreAPI.SystemPoweroff:input_type -> google.protobuf.Empty
+	46, // 78: systemcore.api.v1.SystemCoreAPI.VersionGet:input_type -> google.protobuf.Empty
+	0,  // 79: systemcore.api.v1.SystemCoreAPI.SystemStateGet:output_type -> systemcore.api.v1.SystemState
+	2,  // 80: systemcore.api.v1.SystemCoreAPI.NetworkGet:output_type -> systemcore.api.v1.NetworkState
+	2,  // 81: systemcore.api.v1.SystemCoreAPI.NetworkSet:output_type -> systemcore.api.v1.NetworkState
+	2,  // 82: systemcore.api.v1.SystemCoreAPI.NetworkInterfaceSet:output_type -> systemcore.api.v1.NetworkState
+	2,  // 83: systemcore.api.v1.SystemCoreAPI.NetworkInterfaceDelete:output_type -> systemcore.api.v1.NetworkState
+	2,  // 84: systemcore.api.v1.SystemCoreAPI.NetworkInterfaceDisable:output_type -> systemcore.api.v1.NetworkState
+	2,  // 85: systemcore.api.v1.SystemCoreAPI.NetworkInterfaceEnable:output_type -> systemcore.api.v1.NetworkState
+	2,  // 86: systemcore.api.v1.SystemCoreAPI.NetworkInterfaceKernelSet:output_type -> systemcore.api.v1.NetworkState
+	2,  // 87: systemcore.api.v1.SystemCoreAPI.NetworkStateStream:output_type -> systemcore.api.v1.NetworkState
+	10, // 88: systemcore.api.v1.SystemCoreAPI.RouteList:output_type -> systemcore.api.v1.RouteListResponse
+	10, // 89: systemcore.api.v1.SystemCoreAPI.RouteSet:output_type -> systemcore.api.v1.RouteListResponse
+	20, // 90: systemcore.api.v1.SystemCoreAPI.FirewallGet:output_type -> systemcore.api.v1.FirewallState
+	20, // 91: systemcore.api.v1.SystemCoreAPI.FirewallSet:output_type -> systemcore.api.v1.FirewallState
+	20, // 92: systemcore.api.v1.SystemCoreAPI.FirewallRuleSet:output_type -> systemcore.api.v1.FirewallState
+	20, // 93: systemcore.api.v1.SystemCoreAPI.FirewallForwardSet:output_type -> systemcore.api.v1.FirewallState
+	20, // 94: systemcore.api.v1.SystemCoreAPI.FirewallForwardDelete:output_type -> systemcore.api.v1.FirewallState
+	20, // 95: systemcore.api.v1.SystemCoreAPI.FirewallDnatSet:output_type -> systemcore.api.v1.FirewallState
+	20, // 96: systemcore.api.v1.SystemCoreAPI.FirewallDnatDelete:output_type -> systemcore.api.v1.FirewallState
+	20, // 97: systemcore.api.v1.SystemCoreAPI.FirewallSnatSet:output_type -> systemcore.api.v1.FirewallState
+	20, // 98: systemcore.api.v1.SystemCoreAPI.FirewallSnatDelete:output_type -> systemcore.api.v1.FirewallState
+	23, // 99: systemcore.api.v1.SystemCoreAPI.DNSGet:output_type -> systemcore.api.v1.DNSState
+	23, // 100: systemcore.api.v1.SystemCoreAPI.DNSSet:output_type -> systemcore.api.v1.DNSState
+	24, // 101: systemcore.api.v1.SystemCoreAPI.HostnameGet:output_type -> systemcore.api.v1.HostnameState
+	24, // 102: systemcore.api.v1.SystemCoreAPI.HostnameSet:output_type -> systemcore.api.v1.HostnameState
+	25, // 103: systemcore.api.v1.SystemCoreAPI.TimezoneGet:output_type -> systemcore.api.v1.TimezoneState
+	25, // 104: systemcore.api.v1.SystemCoreAPI.TimezoneSet:output_type -> systemcore.api.v1.TimezoneState
+	26, // 105: systemcore.api.v1.SystemCoreAPI.TimezoneList:output_type -> systemcore.api.v1.TimezoneListResponse
+	29, // 106: systemcore.api.v1.SystemCoreAPI.ServiceList:output_type -> systemcore.api.v1.ServiceListResponse
+	28, // 107: systemcore.api.v1.SystemCoreAPI.ServiceStart:output_type -> systemcore.api.v1.ServiceStatus
+	28, // 108: systemcore.api.v1.SystemCoreAPI.ServiceStop:output_type -> systemcore.api.v1.ServiceStatus
+	28, // 109: systemcore.api.v1.SystemCoreAPI.ServiceRestart:output_type -> systemcore.api.v1.ServiceStatus
+	31, // 110: systemcore.api.v1.SystemCoreAPI.ServiceConfigGet:output_type -> systemcore.api.v1.ServiceConfig
+	31, // 111: systemcore.api.v1.SystemCoreAPI.ServiceConfigSet:output_type -> systemcore.api.v1.ServiceConfig
+	36, // 112: systemcore.api.v1.SystemCoreAPI.MonitorResource:output_type -> systemcore.api.v1.ResourceSnapshot
+	36, // 113: systemcore.api.v1.SystemCoreAPI.MonitorResourceStream:output_type -> systemcore.api.v1.ResourceSnapshot
+	29, // 114: systemcore.api.v1.SystemCoreAPI.ServiceListStream:output_type -> systemcore.api.v1.ServiceListResponse
+	37, // 115: systemcore.api.v1.SystemCoreAPI.ConfigExport:output_type -> systemcore.api.v1.ConfigBlob
+	46, // 116: systemcore.api.v1.SystemCoreAPI.ConfigValidate:output_type -> google.protobuf.Empty
+	46, // 117: systemcore.api.v1.SystemCoreAPI.ConfigImport:output_type -> google.protobuf.Empty
+	46, // 118: systemcore.api.v1.SystemCoreAPI.ConfigResetToDefault:output_type -> google.protobuf.Empty
+	39, // 119: systemcore.api.v1.SystemCoreAPI.ResetList:output_type -> systemcore.api.v1.ResetListResponse
+	46, // 120: systemcore.api.v1.SystemCoreAPI.ResetRun:output_type -> google.protobuf.Empty
+	46, // 121: systemcore.api.v1.SystemCoreAPI.SystemReboot:output_type -> google.protobuf.Empty
+	46, // 122: systemcore.api.v1.SystemCoreAPI.SystemPoweroff:output_type -> google.protobuf.Empty
+	41, // 123: systemcore.api.v1.SystemCoreAPI.VersionGet:output_type -> systemcore.api.v1.VersionInfo
+	79, // [79:124] is the sub-list for method output_type
+	34, // [34:79] is the sub-list for method input_type
+	34, // [34:34] is the sub-list for extension type_name
+	34, // [34:34] is the sub-list for extension extendee
+	0,  // [0:34] is the sub-list for field type_name
 }
 
 func init() { file_system_core_proto_init() }
@@ -3378,14 +3499,14 @@ func file_system_core_proto_init() {
 	}
 	file_system_core_proto_msgTypes[1].OneofWrappers = []any{}
 	file_system_core_proto_msgTypes[7].OneofWrappers = []any{}
-	file_system_core_proto_msgTypes[29].OneofWrappers = []any{}
+	file_system_core_proto_msgTypes[30].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_system_core_proto_rawDesc), len(file_system_core_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   44,
+			NumMessages:   45,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

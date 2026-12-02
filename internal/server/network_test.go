@@ -565,22 +565,18 @@ func TestKernelSetStartsManaging(t *testing.T) {
 	}
 }
 
-// TestForwardingWaitsForTheFirewallOverGRPC: after a failed firewall update,
+// TestForwardingWaitsForTheFirewallOverGRPC: while the filter is not in place,
 // a change asking for ip_forward = 1 is taken into the setting but does not
-// turn forwarding on; the firewall change that succeeds turns it on.
+// turn forwarding on; the firewall change that puts it in place does.
 func TestForwardingWaitsForTheFirewallOverGRPC(t *testing.T) {
 	h := networkHarness(t)
 	ctx := context.Background()
 	if !h.store.Setting().Firewall.Enabled {
 		t.Fatal("the test needs the default setting's firewall enabled")
 	}
-	h.fail("iptables-restore --noflush", errors.New("restore failed"))
-	if err := h.api.d.Firewall.Apply(ctx, h.store.Setting()); err == nil {
-		t.Fatal("the firewall update did not fail")
-	}
-	// The network change tries the firewall again, which fails again: the
-	// change goes ahead, forwarding stays off.
-	h.fail("iptables-restore --noflush", errors.New("restore failed"))
+	// The network change tries the firewall, which fails: the change goes
+	// ahead, forwarding stays off.
+	h.failAll = map[string]error{"iptables-restore --noflush": errors.New("restore failed")}
 	st, err := h.api.NetworkInterfaceKernelSet(ctx, &api.NetworkInterfaceKernelSetRequest{Name: "eth2", IpForward: u32(1)})
 	if err != nil {
 		t.Fatal(err)
@@ -589,6 +585,7 @@ func TestForwardingWaitsForTheFirewallOverGRPC(t *testing.T) {
 		t.Errorf("setting %v, kernel %d; want 1 in the setting and forwarding still off",
 			byName(st)["eth2"], h.nl.Conf(platform.IPv4Forwarding, "eth2"))
 	}
+	h.failAll = nil
 	if _, err := h.api.FirewallSet(ctx, &api.FirewallSetRequest{Enabled: true}); err != nil {
 		t.Fatal(err)
 	}

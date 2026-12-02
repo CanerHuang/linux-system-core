@@ -454,7 +454,7 @@ func TestRefusedChangeLeavesAddresses(t *testing.T) {
 		t.Fatalf("err = %v, want ErrNotListed", err)
 	}
 	tp.nl.ResetCalls()
-	if err := tp.c.ConvergeInterfaces(Restoring(context.Background()), old); err != nil {
+	if err := tp.c.ConvergeInterfaces(platform.Restoring(context.Background()), old); err != nil {
 		t.Fatal(err)
 	}
 	if calls := tp.nl.Calls(); len(calls) != 0 {
@@ -488,7 +488,7 @@ func TestFailedChangeGivesBackWhatItTook(t *testing.T) {
 	}
 	tp.nl.Fail = nil
 
-	back := Restoring(ctx)
+	back := platform.Restoring(ctx)
 	if err := tp.c.ConvergeInterfaces(back, old); err != nil {
 		t.Fatal(err)
 	}
@@ -565,7 +565,7 @@ func TestPuttingBackIsLenient(t *testing.T) {
 	tp := newTopo(t)
 	old := ifcs(map[string]config.SettingInterface{"eth9": {IPs: []string{"10.9.0.1/24"}}},
 		config.SettingRoute{Destination: "10.99.0.0/16", Gateway: "10.9.0.254", Interface: "eth9"})
-	back := Restoring(context.Background())
+	back := platform.Restoring(context.Background())
 	if err := tp.c.ConvergeInterfaces(back, old); err != nil {
 		t.Errorf("interfaces: %v", err)
 	}

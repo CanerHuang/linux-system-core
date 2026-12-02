@@ -167,6 +167,7 @@ func cmdStatus(c *cli, args []string) error {
 	return c.show(st, func(w io.Writer) {
 		fmt.Fprintf(w, "converged %s\n", convergeText(converge))
 		fmt.Fprintf(w, "hostname  %s\ntimezone  %s\n", st.GetHostname().GetHostname(), st.GetTimezone().GetTimezone())
+		fmt.Fprintf(w, "firewall  %s\n", firewallStateText(st.GetFirewall()))
 		section(w, "network")
 		printInterfaces(w, st.GetInterfaces())
 		section(w, "routes")

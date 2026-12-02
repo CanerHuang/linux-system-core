@@ -22,7 +22,7 @@ func (a *API) SystemStateGet(ctx context.Context, _ *emptypb.Empty) (*api.System
 	return &api.SystemState{
 		Interfaces: interfacesToPB(a.d.Net.State(s)),
 		Routes:     routesToPB(s.Route),
-		Firewall:   firewallToPB(a.p, s),
+		Firewall:   firewallToPB(a.p, s, a.d.Firewall.Status()),
 		Dns:        dnsToPB(s),
 		Hostname:   &api.HostnameState{Hostname: s.Hostname.Hostname},
 		Timezone:   &api.TimezoneState{Timezone: s.Timezone.Timezone},

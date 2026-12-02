@@ -236,13 +236,17 @@ func (s *Store) seedFromDefault() (*Setting, error) {
 
 // decodeStrict rejects keys the struct does not know. A misspelled key is
 // otherwise accepted and silently ignored, which turns a typo into a setting
-// that quietly never takes effect. Its errors say where (tomlProblems).
+// that quietly never takes effect. Its errors say where (tomlProblems). A
+// document nested too deep is refused without decoding it.
 //
 // complete reports whether out holds everything else in raw, so that it is
 // worth validating too: a key the struct does not know is skipped and the
 // rest decoded, while a syntax error or a value of the wrong type stops the
 // decode where it is.
 func decodeStrict(raw []byte, out any) (complete bool, err error) {
+	if err := platform.CheckTOMLDepth(raw); err != nil {
+		return false, err
+	}
 	dec := toml.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	err = dec.Decode(out)

@@ -13,25 +13,34 @@
 package config
 
 import (
-	"fmt"
 	"io/fs"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/pelletier/go-toml/v2/unstable"
 )
 
-// Duration decodes TOML strings like "5s" / "1500ms".
-type Duration time.Duration
+// Duration decodes TOML strings like "5s" / "1500ms", and nothing else. It is
+// a struct so that a bare number is refused rather than read as nanoseconds:
+// go-toml puts a number straight into an integer type and asks UnmarshalText
+// only for other types.
+type Duration struct{ d time.Duration }
 
-func (d Duration) AsDuration() time.Duration { return time.Duration(d) }
-func (d Duration) String() string            { return time.Duration(d).String() }
+func NewDuration(d time.Duration) Duration { return Duration{d} }
 
+func (d Duration) AsDuration() time.Duration { return d.d }
+func (d Duration) String() string            { return d.d.String() }
+
+// UnmarshalText is called with a string's value, or a number's or boolean's
+// text as it is in the document. The error is go-toml's own kind, pointing at
+// text, so that tomlProblems can say where it is.
 func (d *Duration) UnmarshalText(text []byte) error {
 	v, err := time.ParseDuration(string(text))
 	if err != nil {
-		return fmt.Errorf("parse duration %q: %w", text, err)
+		return unstable.NewParserError(text, "parse duration %q: %v", text, err)
 	}
-	*d = Duration(v)
+	d.d = v
 	return nil
 }
 

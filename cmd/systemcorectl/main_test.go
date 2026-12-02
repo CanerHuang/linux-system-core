@@ -43,11 +43,13 @@ type fakeAPI struct {
 	// notConverged makes the health service say systemcore.converge is
 	// NOT_SERVING.
 	notConverged bool
+	// firewall, when set, is what FirewallGet answers.
+	firewall *api.FirewallState
 }
 
 func (f *fakeAPI) SystemStateGet(context.Context, *emptypb.Empty) (*api.SystemState, error) {
 	return &api.SystemState{Hostname: &api.HostnameState{Hostname: "box"}, Timezone: &api.TimezoneState{Timezone: "Asia/Taipei"},
-		Firewall: &api.FirewallState{}}, nil
+		Firewall: &api.FirewallState{State: "in_place"}}, nil
 }
 
 func (f *fakeAPI) NetworkGet(context.Context, *emptypb.Empty) (*api.NetworkState, error) {
@@ -77,6 +79,9 @@ func (f *fakeAPI) ServiceStart(_ context.Context, ref *api.ServiceRef) (*api.Ser
 }
 
 func (f *fakeAPI) FirewallGet(context.Context, *emptypb.Empty) (*api.FirewallState, error) {
+	if f.firewall != nil {
+		return f.firewall, nil
+	}
 	return &api.FirewallState{
 		Enabled: true, Control: true,
 		Rules: []*api.FirewallRule{
@@ -480,7 +485,7 @@ func TestFirewallTable(t *testing.T) {
 // whole setting came out, and --json carries it beside the state.
 func TestStatusShowsConverge(t *testing.T) {
 	r := runCtl(t, "", false, "--unix", serveUnix(t, &fakeAPI{}), "status")
-	if r.code != 0 || !strings.HasPrefix(r.stdout, "converged yes\nhostname  box\n") {
+	if r.code != 0 || !strings.HasPrefix(r.stdout, "converged yes\nhostname  box\ntimezone  Asia/Taipei\nfirewall  yes: ") {
 		t.Errorf("status: exit %d\n%s%s", r.code, r.stdout, r.stderr)
 	}
 	r = runCtl(t, "", false, "--unix", serveUnix(t, &fakeAPI{notConverged: true}), "status")
@@ -498,5 +503,50 @@ func TestStatusShowsConverge(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(r.stdout), &got); err != nil || got.Converge != "NOT_SERVING" || got.State.Hostname.Hostname != "box" {
 		t.Errorf("--json status: %v, %+v\n%s", err, got, r.stdout)
+	}
+}
+
+// TestFirewallInForce: what the filter on the host is, beside the switch of
+// the setting, with the rules that are not installed and the last error.
+func TestFirewallInForce(t *testing.T) {
+	for _, tc := range []struct {
+		fw   *api.FirewallState
+		want []string
+		not  []string
+	}{
+		{&api.FirewallState{Enabled: true, State: "in_place"},
+			[]string{"firewall on ", "in force yes: policies DROP, every rule"}, []string{"last error", "NOT INSTALLED"}},
+		{&api.FirewallState{Enabled: true, State: "in_place", LastError: "ipv4: set INPUT policy DROP: x"},
+			[]string{"in force yes: policies DROP, but the last apply was not carried through; the chains it did not get to are as they were",
+				"last error: ipv4: set INPUT policy DROP: x"}, []string{"every rule of the setting"}},
+		{&api.FirewallState{Enabled: true, State: "partial", LastError: "ipv4: firewall.input.ngap is not installed: no module",
+			Skipped: []*api.FirewallSkippedRule{{Kind: "input", Name: "ngap", Family: "ipv4", Reason: "no module"}}},
+			[]string{"in force partly: policies DROP, 1 of", "NOT INSTALLED NAME FAMILY REASON", "input ngap ipv4 no module"}, []string{"last error"}},
+		// A step failing too: the rules' lines are in the table, the step's
+		// error is not lost.
+		{&api.FirewallState{Enabled: true, State: "partial",
+			LastError: "ipv4: rebuild SYSTEMCORE-FORWARD chain: x\nipv4: firewall.input.ngap is not installed: no module",
+			Skipped:   []*api.FirewallSkippedRule{{Kind: "input", Name: "ngap", Family: "ipv4", Reason: "no module"}}},
+			[]string{"in force partly: policies DROP, 1 of the setting's rules not installed, and the last apply was not carried through",
+				"input ngap ipv4 no module", "last error: ipv4: rebuild SYSTEMCORE-FORWARD chain: x RULE"}, []string{"last error: ipv4: firewall.input"}},
+		{&api.FirewallState{Enabled: true, LastError: "ipv4: iptables: no answer"},
+			[]string{"in force cannot be confirmed: ", "last error: ipv4: iptables: no answer"}, nil},
+		{&api.FirewallState{Enabled: true, State: "unprotected", LastError: "ipv4: create chain SYSTEMCORE: x\nipv6: y"},
+			[]string{"in force NO: ", "last error: ipv4: create chain SYSTEMCORE: x ipv6: y"}, nil},
+		{&api.FirewallState{State: "off"}, []string{"firewall off ", "in force off in the setting"}, nil},
+		{&api.FirewallState{Enabled: true}, []string{"in force not known"}, nil},
+	} {
+		r := runCtl(t, "", false, "--unix", serveUnix(t, &fakeAPI{firewall: tc.fw}), "firewall")
+		out := strings.Join(strings.Fields(r.stdout), " ")
+		for _, want := range tc.want {
+			if r.code != 0 || !strings.Contains(out, want) {
+				t.Errorf("%s: lacks %q:\n%s", tc.fw.GetState(), want, r.stdout)
+			}
+		}
+		for _, not := range tc.not {
+			if strings.Contains(out, not) {
+				t.Errorf("%s: has %q:\n%s", tc.fw.GetState(), not, r.stdout)
+			}
+		}
 	}
 }

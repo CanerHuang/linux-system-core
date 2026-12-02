@@ -82,7 +82,7 @@ type holding struct {
 func (c *Controller) ConvergeRoutes(ctx context.Context, s *config.Setting) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.convergeRoutes(s, newPlan(c.p, s), nil, restoring(ctx))
+	return c.convergeRoutes(s, newPlan(c.p, s), nil, platform.IsRestoring(ctx))
 }
 
 // ReconcileRoutes is ConvergeRoutes for the startup converge: a route on an
