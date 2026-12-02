@@ -174,6 +174,10 @@ type NetworkInterface struct {
 	LinkSpeedMbps uint32   `protobuf:"varint,23,opt,name=link_speed_mbps,json=linkSpeedMbps,proto3" json:"link_speed_mbps,omitempty"`
 	LinkDuplex    string   `protobuf:"bytes,24,opt,name=link_duplex,json=linkDuplex,proto3" json:"link_duplex,omitempty"`
 	LinkModes     []string `protobuf:"bytes,25,rep,name=link_modes,json=linkModes,proto3" json:"link_modes,omitempty"`
+	// setting 裡的 mtu；0 = setting 沒寫，systemCore 不碰這張介面的 MTU。mtu（4）是核心
+	// 回報的實際值。要改 vlan / bridge 的其他欄位而不動 MTU 時，把這個值原樣帶進
+	// NetworkInterfaceSetRequest.mtu：沒設的帶 0 還是不設定，設了的帶回去還是那個值。
+	MtuSetting    int32 `protobuf:"varint,26,opt,name=mtu_setting,json=mtuSetting,proto3" json:"mtu_setting,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -383,6 +387,13 @@ func (x *NetworkInterface) GetLinkModes() []string {
 	return nil
 }
 
+func (x *NetworkInterface) GetMtuSetting() int32 {
+	if x != nil {
+		return x.MtuSetting
+	}
+	return 0
+}
+
 type NetworkState struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
 	Interfaces []*NetworkInterface    `protobuf:"bytes,1,rep,name=interfaces,proto3" json:"interfaces,omitempty"`
@@ -573,7 +584,8 @@ type NetworkInterfaceSetRequest struct {
 	Ports []string `protobuf:"bytes,5,rep,name=ports,proto3" json:"ports,omitempty"`
 	Ips   []string `protobuf:"bytes,6,rep,name=ips,proto3" json:"ips,omitempty"`
 	// 0 表示不設定。bridge 的 MTU 會先套到每個 port 再套到 bridge；bridge 不設 MTU
-	// 時 bridge 與 port 都不碰。vlan 不可大於 parent。
+	// 時 bridge 與 port 都不碰。vlan 不可大於 parent。整筆取代，所以要維持原本的
+	// 設定就帶 NetworkInterface.mtu_setting（不是實際值 mtu）。
 	Mtu int32 `protobuf:"varint,7,opt,name=mtu,proto3" json:"mtu,omitempty"`
 	// bridge 用：bridge 的 MAC，寫法 aa:bb:cc:dd:ee:ff，大小寫都收、存成小寫。必須是
 	// 單播、不可全 0，不可與另一個 bridge 相同。空 = 不指定：新的 bridge（含從 vlan
@@ -3342,7 +3354,7 @@ const file_system_core_proto_rawDesc = "" +
 	"\x03dns\x18\x04 \x01(\v2\x1b.systemcore.api.v1.DNSStateR\x03dns\x12<\n" +
 	"\bhostname\x18\x05 \x01(\v2 .systemcore.api.v1.HostnameStateR\bhostname\x12<\n" +
 	"\btimezone\x18\x06 \x01(\v2 .systemcore.api.v1.TimezoneStateR\btimezone\x12<\n" +
-	"\bservices\x18\a \x03(\v2 .systemcore.api.v1.ServiceStatusR\bservices\"\x90\x06\n" +
+	"\bservices\x18\a \x03(\v2 .systemcore.api.v1.ServiceStatusR\bservices\"\xb1\x06\n" +
 	"\x10NetworkInterface\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x16\n" +
 	"\x06device\x18\x02 \x01(\tR\x06device\x12\x10\n" +
@@ -3374,7 +3386,9 @@ const file_system_core_proto_rawDesc = "" +
 	"\vlink_duplex\x18\x18 \x01(\tR\n" +
 	"linkDuplex\x12\x1d\n" +
 	"\n" +
-	"link_modes\x18\x19 \x03(\tR\tlinkModesB\r\n" +
+	"link_modes\x18\x19 \x03(\tR\tlinkModes\x12\x1f\n" +
+	"\vmtu_setting\x18\x1a \x01(\x05R\n" +
+	"mtuSettingB\r\n" +
 	"\v_ip_forwardB\f\n" +
 	"\n" +
 	"_accept_raB\x0f\n" +

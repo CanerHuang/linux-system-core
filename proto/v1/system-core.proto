@@ -100,7 +100,7 @@ service SystemCoreAPI {
   rpc NetworkInterfaceLinkSet (NetworkInterfaceLinkSetRequest) returns (NetworkState);
 
   // NetworkStateStream 連上先推一份完整狀態，之後任一介面的 admin_up / carrier /
-  // ips / mtu / mac / 速度設定與實際的速率、雙工有變化、或列出的裝置出現 / 消失就推
+  // ips / mtu（實際值與設定值）/ mac / 速度設定與實際的速率、雙工有變化、或列出的裝置出現 / 消失就推
   // 整份。200ms 內的連續變化合併成一次推送。
   rpc NetworkStateStream (google.protobuf.Empty) returns (stream NetworkState);
 
@@ -271,6 +271,10 @@ message NetworkInterface {
   uint32 link_speed_mbps  = 23;
   string link_duplex      = 24;
   repeated string link_modes = 25;
+  // setting 裡的 mtu；0 = setting 沒寫，systemCore 不碰這張介面的 MTU。mtu（4）是核心
+  // 回報的實際值。要改 vlan / bridge 的其他欄位而不動 MTU 時，把這個值原樣帶進
+  // NetworkInterfaceSetRequest.mtu：沒設的帶 0 還是不設定，設了的帶回去還是那個值。
+  int32 mtu_setting = 26;
 }
 
 message NetworkState {
@@ -307,7 +311,8 @@ message NetworkInterfaceSetRequest {
   repeated string ports = 5;
   repeated string ips = 6;
   // 0 表示不設定。bridge 的 MTU 會先套到每個 port 再套到 bridge；bridge 不設 MTU
-  // 時 bridge 與 port 都不碰。vlan 不可大於 parent。
+  // 時 bridge 與 port 都不碰。vlan 不可大於 parent。整筆取代，所以要維持原本的
+  // 設定就帶 NetworkInterface.mtu_setting（不是實際值 mtu）。
   int32 mtu = 7;
   // bridge 用：bridge 的 MAC，寫法 aa:bb:cc:dd:ee:ff，大小寫都收、存成小寫。必須是
   // 單播、不可全 0，不可與另一個 bridge 相同。空 = 不指定：新的 bridge（含從 vlan

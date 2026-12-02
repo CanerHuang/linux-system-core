@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -76,7 +77,7 @@ func (f *fakeAPI) NetworkGet(context.Context, *emptypb.Empty) (*api.NetworkState
 				AdminUp: true, Carrier: true, Managed: true, DeviceKind: "physical", Enabled: true,
 				IpForward: &zero, AcceptRa: &two, Mac: "08:35:71:34:c7:d5",
 				Autoneg: &yes, Speed: &gig, Duplex: &full, LinkSpeedMbps: 1000, LinkDuplex: "full", LinkModes: []string{"100/full", "1000/full"}},
-			{Name: "v100", Device: "v100", Kind: "vlan", Parent: "mgmt", VlanId: 100, Mtu: 1500, OperStatus: "up",
+			{Name: "v100", Device: "v100", Kind: "vlan", Parent: "mgmt", VlanId: 100, Mtu: 1400, MtuSetting: 1400, OperStatus: "up",
 				Control: true, AdminUp: true, Carrier: true, Managed: true, DeviceKind: "vlan", Enabled: true},
 			{Name: "eth2", Device: "eth2", Mtu: 1500, OperStatus: "down", Control: true, DeviceKind: "physical", Enabled: true},
 		},
@@ -198,7 +199,8 @@ func TestNetworkTables(t *testing.T) {
 	wide := runCtl(t, "", false, "--unix", sock, "network", "-o", "wide")
 	if !strings.Contains(wide.stdout, "DEVICE KIND") || !strings.Contains(wide.stdout, "PORTS") ||
 		!strings.Contains(wide.stdout, "DISABLE IPV6") || !strings.Contains(wide.stdout, " MAC ") ||
-		!strings.Contains(wide.stdout, "1500  08:35:71:34:c7:d5  10.0.1.41/24") ||
+		!regexp.MustCompile(`mgmt .* 1500 +- +08:35:71:34:c7:d5  10\.0\.1\.41/24`).MatchString(wide.stdout) ||
+		!regexp.MustCompile(`v100 .* 1400 +1400 `).MatchString(wide.stdout) || !strings.Contains(wide.stdout, "MTU SETTING") ||
 		!strings.Contains(wide.stdout, "LINK SETTING") || !strings.Contains(wide.stdout, "auto 1000/full  1000/full  100/full, 1000/full") {
 		t.Errorf("network -o wide:\n%s", wide.stdout)
 	}

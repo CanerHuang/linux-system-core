@@ -103,6 +103,7 @@ systemcorectl --json route           # 原始的 API 回應
     - 看得出來的地方：啟動時那一行 ERR（`what was filled in could not be written to the setting file`）、`-check` 的 note（`the start uses what it fills in, but cannot write it to the setting file`）、變更被拒的訊息（`the setting would be too large to write`）。
     - 解法：用 ConfigImport 匯入一份較小的設定，或停掉 daemon 手改 setting 檔。
   - 解析的時間：認得的內容在上限以內都不到 0.5 秒。不認得的 key 或表格很多時，時間和「不認得的數量 × 內容大小」成正比；上限以內最壞的寫法（20,000 個不認得的 key、內容接近 1 MiB）在開發機約 9 秒。一次只解析一份，但一份用的 CPU 不只一個核心：2 vCPU 的實驗機上，這樣一份要 9 秒、用掉 11.6 秒的 CPU，排隊解析的期間 daemon 的 CPU 是 120–141%。
+- **改 vlan／bridge 時維持 MTU 的設定**：`NetworkInterface` 的 `mtu` 是核心回報的實際值，`mtu_setting` 是 setting 裡的值（0 = 沒寫，systemCore 不碰這張介面的 MTU）。`NetworkInterfaceSet` 是整筆取代，要改 vlan／bridge 的其他欄位（例如 `ports`、`mac`）而不動 MTU，就把 `mtu_setting` 原樣帶進 `mtu`：沒設的帶 0 還是不設定，設了 9000 的帶回去還是 9000。帶實際值 `mtu` 的話，原本沒設的會多出一個設定，之後每次收斂都套用。設過的 MTU 沒辦法經 API 改回不碰。
 - **首筆監控**：啟動後約 0.2 秒就有第一筆資源快照，MonitorResource 不必等一整個 `cpu_sample_interval`。
 - **網路介面的流量**：MonitorResource／MonitorResourceStream 的 `interfaces`，先是 NetworkGet 列出的介面，名稱與順序相同；接著是唯讀檔 `[monitor] extra_interfaces` 列的、主機上有的裝置（`monitor_only = true`，照裝置名稱排序），例如被 `[network.discover] hide` 擋掉的 tun，它們只回報流量，不在 NetworkGet 裡，也不能經 gRPC 設定。
   - 每筆另有 `carrier`、`device_kind`，和 NetworkGet 同一個意思；`speed_mbps` 是實體網卡的連線速率（Mb/s），只對有 link 的實體網卡讀（ethtool），tun、bridge、vlan、沒有 link、驅動沒有回報的都是 0。

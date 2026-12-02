@@ -92,6 +92,15 @@ func confOf(v *uint32) string {
 	return strconv.FormatUint(uint64(*v), 10)
 }
 
+// mtuSettingOf is the setting's mtu, "" (shown "-") when it leaves the MTU
+// alone.
+func mtuSettingOf(ifc *api.NetworkInterface) string {
+	if ifc.GetMtuSetting() == 0 {
+		return ""
+	}
+	return strconv.Itoa(int(ifc.GetMtuSetting()))
+}
+
 // kernelOf lists the kernel parameters the setting has for an interface.
 func kernelOf(ifc *api.NetworkInterface) string {
 	var set []string
@@ -125,13 +134,13 @@ func printInterfacesWide(w io.Writer, ifcs []*api.NetworkInterface) {
 		}
 		rows[i] = []string{ifc.GetName(), ifc.GetDevice(), ifc.GetKind(), ifc.GetDeviceKind(),
 			yesNo(ifc.GetManaged()), yesNo(ifc.GetEnabled()), yesNo(ifc.GetControl()),
-			yesNo(ifc.GetAdminUp()), yesNo(ifc.GetCarrier()), ifc.GetOperStatus(), mtuOf(ifc), ifc.GetMac(),
+			yesNo(ifc.GetAdminUp()), yesNo(ifc.GetCarrier()), ifc.GetOperStatus(), mtuOf(ifc), mtuSettingOf(ifc), ifc.GetMac(),
 			list(ifc.GetIps()), ifc.GetParent(), vlan, list(ifc.GetPorts()),
 			confOf(ifc.IpForward), confOf(ifc.AcceptRa), confOf(ifc.DisableIpv6),
 			linkSetting(ifc), linkNow(ifc), list(ifc.GetLinkModes())}
 	}
 	table(w, []string{"NAME", "DEVICE", "KIND", "DEVICE KIND", "MANAGED", "ENABLED", "CONTROL",
-		"ADMIN UP", "CARRIER", "OPER", "MTU", "MAC", "ADDRESSES", "PARENT", "VLAN", "PORTS",
+		"ADMIN UP", "CARRIER", "OPER", "MTU", "MTU SETTING", "MAC", "ADDRESSES", "PARENT", "VLAN", "PORTS",
 		"IP FORWARD", "ACCEPT RA", "DISABLE IPV6", "LINK SETTING", "LINK", "LINK MODES"}, rows)
 }
 

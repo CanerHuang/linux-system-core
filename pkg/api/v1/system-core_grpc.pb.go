@@ -165,7 +165,7 @@ type SystemCoreAPIClient interface {
 	// 起不來，就連不回來，沒有自動退回。
 	NetworkInterfaceLinkSet(ctx context.Context, in *NetworkInterfaceLinkSetRequest, opts ...grpc.CallOption) (*NetworkState, error)
 	// NetworkStateStream 連上先推一份完整狀態，之後任一介面的 admin_up / carrier /
-	// ips / mtu / mac / 速度設定與實際的速率、雙工有變化、或列出的裝置出現 / 消失就推
+	// ips / mtu（實際值與設定值）/ mac / 速度設定與實際的速率、雙工有變化、或列出的裝置出現 / 消失就推
 	// 整份。200ms 內的連續變化合併成一次推送。
 	NetworkStateStream(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (grpc.ServerStreamingClient[NetworkState], error)
 	RouteList(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*RouteListResponse, error)
@@ -840,7 +840,7 @@ type SystemCoreAPIServer interface {
 	// 起不來，就連不回來，沒有自動退回。
 	NetworkInterfaceLinkSet(context.Context, *NetworkInterfaceLinkSetRequest) (*NetworkState, error)
 	// NetworkStateStream 連上先推一份完整狀態，之後任一介面的 admin_up / carrier /
-	// ips / mtu / mac / 速度設定與實際的速率、雙工有變化、或列出的裝置出現 / 消失就推
+	// ips / mtu（實際值與設定值）/ mac / 速度設定與實際的速率、雙工有變化、或列出的裝置出現 / 消失就推
 	// 整份。200ms 內的連續變化合併成一次推送。
 	NetworkStateStream(*emptypb.Empty, grpc.ServerStreamingServer[NetworkState]) error
 	RouteList(context.Context, *emptypb.Empty) (*RouteListResponse, error)

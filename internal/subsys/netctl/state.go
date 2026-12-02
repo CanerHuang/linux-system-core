@@ -38,6 +38,9 @@ type InterfaceState struct {
 	IPForward   *int
 	AcceptRA    *int
 	DisableIPv6 *int
+	// MTUSetting is the setting's mtu, 0 when it leaves the MTU alone; MTU
+	// below is the kernel's.
+	MTUSetting int
 	// Autoneg, Speed and Duplex are the setting's link settings; nil, 0 and
 	// "" when it leaves the link alone.
 	Autoneg *bool
@@ -202,6 +205,7 @@ func (c *Controller) stateOf(s *config.Setting, links []platform.Link) []Interfa
 			IPForward:   m.want.IPForward,
 			AcceptRA:    m.want.AcceptRA,
 			DisableIPv6: m.want.DisableIPv6,
+			MTUSetting:  m.want.MTU,
 			Autoneg:     m.want.Autoneg,
 			Speed:       m.want.Speed,
 			Duplex:      m.want.Duplex,

@@ -442,7 +442,7 @@ func (a *API) publishNetwork() {
 func sameNetwork(a, b []netctl.InterfaceState) bool {
 	return slices.EqualFunc(a, b, func(x, y netctl.InterfaceState) bool {
 		return x.Name == y.Name && x.AdminUp == y.AdminUp && x.Carrier == y.Carrier &&
-			x.MTU == y.MTU && x.OperStatus == y.OperStatus && x.Present == y.Present &&
+			x.MTU == y.MTU && x.MTUSetting == y.MTUSetting && x.OperStatus == y.OperStatus && x.Present == y.Present &&
 			x.Managed == y.Managed && x.Kind == y.Kind && x.DeviceKind == y.DeviceKind &&
 			x.Parent == y.Parent && x.VlanID == y.VlanID && slices.Equal(x.Ports, y.Ports) && x.Enabled == y.Enabled &&
 			slices.Equal(x.IPs, y.IPs) && sameInt(x.IPForward, y.IPForward) && sameInt(x.AcceptRA, y.AcceptRA) &&

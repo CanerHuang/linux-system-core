@@ -24,6 +24,7 @@ func interfacesToPB(states []netctl.InterfaceState) []*api.NetworkInterface {
 			Device:        st.Device,
 			Ips:           slices.Clone(st.IPs),
 			Mtu:           int32(st.MTU),
+			MtuSetting:    int32(st.MTUSetting),
 			OperStatus:    st.OperStatus,
 			Control:       st.Control,
 			AdminUp:       st.AdminUp,
