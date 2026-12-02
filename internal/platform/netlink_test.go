@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -357,7 +360,7 @@ func TestVlansAndBridges(t *testing.T) {
 			t.Errorf("vlan above its parent: %v, want ERANGE", err)
 		}
 
-		if err := n.LinkAddBridge("scbr0"); err != nil {
+		if err := n.LinkAddBridge("scbr0", nil); err != nil {
 			t.Fatal(err)
 		}
 		br, err := n.LinkByName("scbr0")
@@ -519,4 +522,106 @@ func TestDeletingWhatIsNotThere(t *testing.T) {
 			}
 		}
 	})
+}
+
+// addrAssignType reads /sys/class/net/<name>/addr_assign_type as the
+// namespace of the calling thread sees it: a sysfs mounted in a mount
+// namespace of the thread's own shows the devices of its network namespace.
+// It reports false when that cannot be set up here.
+func addrAssignType(t *testing.T, name string) (string, bool) {
+	t.Helper()
+	if err := unix.Unshare(unix.CLONE_NEWNS); err != nil {
+		t.Logf("unshare a mount namespace: %v", err)
+		return "", false
+	}
+	if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
+		t.Logf("make the mounts private: %v", err)
+		return "", false
+	}
+	dir := t.TempDir()
+	if err := unix.Mount("sysfs", dir, "sysfs", 0, ""); err != nil {
+		t.Logf("mount sysfs: %v", err)
+		return "", false
+	}
+	defer unix.Unmount(dir, unix.MNT_DETACH)
+	b, err := os.ReadFile(filepath.Join(dir, "class/net", name, "addr_assign_type"))
+	if err != nil {
+		t.Logf("read addr_assign_type: %v", err)
+		return "", false
+	}
+	return strings.TrimSpace(string(b)), true
+}
+
+// TestBridgeMAC pins the kernel behaviour netctl rests on: a bridge created
+// with an address keeps it as one set by hand (addr_assign_type 3, which
+// udev leaves alone) whatever ports come and go, takes a new one while up
+// without its ports changing, and refuses a multicast address.
+func TestBridgeMAC(t *testing.T) {
+	inNetns(t, func(n *Netlink) {
+		mac := net.HardwareAddr{0x02, 0x1a, 0x2b, 0x3c, 0x4d, 0x5e}
+		if err := n.LinkAddBridge("scbr0", mac); err != nil {
+			t.Skipf("create bridge: %v", err)
+		}
+		br, err := n.LinkByName("scbr0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if br.MAC != "02:1a:2b:3c:4d:5e" || br.PermMAC != "" {
+			t.Errorf("new bridge mac %q perm %q, want 02:1a:2b:3c:4d:5e and none", br.MAC, br.PermMAC)
+		}
+		port := addDummy(t, n, "sct1")
+		if port.MAC == "" || port.PermMAC != "" {
+			t.Errorf("dummy mac %q perm %q, want one, and no permanent one", port.MAC, port.PermMAC)
+		}
+		if err := n.LinkSetMaster(port.Index, br.Index); err != nil {
+			t.Fatal(err)
+		}
+		if err := n.LinkSetUp(br.Index); err != nil {
+			t.Fatal(err)
+		}
+		if br, _ = n.LinkByName("scbr0"); br.MAC != "02:1a:2b:3c:4d:5e" {
+			t.Errorf("bridge mac after a port went in: %q", br.MAC)
+		}
+		other := net.HardwareAddr{0x0a, 0x00, 0x00, 0x00, 0x00, 0x01}
+		if err := n.LinkSetMAC(br.Index, other); err != nil {
+			t.Fatalf("set the mac of a bridge that is up: %v", err)
+		}
+		br, _ = n.LinkByName("scbr0")
+		p, _ := n.LinkByName("sct1")
+		if br.MAC != "0a:00:00:00:00:01" || !br.AdminUp() || p.MasterIndex != br.Index || p.MAC != port.MAC {
+			t.Errorf("after LinkSetMAC: bridge %+v, port %+v", br, p)
+		}
+		if err := n.LinkSetMaster(p.Index, 0); err != nil {
+			t.Fatal(err)
+		}
+		if br, _ = n.LinkByName("scbr0"); br.MAC != "0a:00:00:00:00:01" {
+			t.Errorf("bridge mac after its port left: %q", br.MAC)
+		}
+		if err := n.LinkSetMAC(br.Index, net.HardwareAddr{0x01, 0, 0x5e, 0, 0, 1}); !errors.Is(err, unix.EADDRNOTAVAIL) {
+			t.Errorf("a multicast mac: %v, want EADDRNOTAVAIL", err)
+		}
+		if typ, ok := addrAssignType(t, "scbr0"); ok && typ != "3" {
+			t.Errorf("addr_assign_type = %s, want 3 (set)", typ)
+		}
+	})
+}
+
+// TestParseLinkAddresses reads IFLA_ADDRESS and IFLA_PERM_ADDRESS, which no
+// device in a fresh namespace has both of.
+func TestParseLinkAddresses(t *testing.T) {
+	data, err := encodeAttrs(ifinfomsg(7, 0, 0), func(ae *netlink.AttributeEncoder) {
+		ae.String(unix.IFLA_IFNAME, "eth0")
+		ae.Bytes(unix.IFLA_ADDRESS, []byte{0x02, 0xAB, 0, 0, 0, 1})
+		ae.Bytes(unix.IFLA_PERM_ADDRESS, []byte{0x08, 0x35, 0x71, 0x34, 0xC7, 0xD5})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := parseLink(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l.MAC != "02:ab:00:00:00:01" || l.PermMAC != "08:35:71:34:c7:d5" {
+		t.Errorf("mac %q perm %q", l.MAC, l.PermMAC)
+	}
 }

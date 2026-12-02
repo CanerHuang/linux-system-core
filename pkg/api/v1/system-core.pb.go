@@ -156,9 +156,13 @@ type NetworkInterface struct {
 	Enabled bool `protobuf:"varint,15,opt,name=enabled,proto3" json:"enabled,omitempty"`
 	// 核心參數的設定值（NetworkInterfaceKernelSet），不是核心目前的值。沒有值表示
 	// setting 沒寫，systemCore 不碰它。
-	IpForward     *uint32 `protobuf:"varint,16,opt,name=ip_forward,json=ipForward,proto3,oneof" json:"ip_forward,omitempty"`
-	AcceptRa      *uint32 `protobuf:"varint,17,opt,name=accept_ra,json=acceptRa,proto3,oneof" json:"accept_ra,omitempty"`
-	DisableIpv6   *uint32 `protobuf:"varint,18,opt,name=disable_ipv6,json=disableIpv6,proto3,oneof" json:"disable_ipv6,omitempty"`
+	IpForward   *uint32 `protobuf:"varint,16,opt,name=ip_forward,json=ipForward,proto3,oneof" json:"ip_forward,omitempty"`
+	AcceptRa    *uint32 `protobuf:"varint,17,opt,name=accept_ra,json=acceptRa,proto3,oneof" json:"accept_ra,omitempty"`
+	DisableIpv6 *uint32 `protobuf:"varint,18,opt,name=disable_ipv6,json=disableIpv6,proto3,oneof" json:"disable_ipv6,omitempty"`
+	// 核心回報的實際 MAC，小寫、冒號分隔，每一種介面都有；裝置不在、或裝置沒有
+	// link-layer 位址（如 tun）時為空。bridge 的設定值在收斂成功時與這裡相同，
+	// 設定值本身看 ConfigExport。
+	Mac           string `protobuf:"bytes,19,opt,name=mac,proto3" json:"mac,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -317,6 +321,13 @@ func (x *NetworkInterface) GetDisableIpv6() uint32 {
 		return *x.DisableIpv6
 	}
 	return 0
+}
+
+func (x *NetworkInterface) GetMac() string {
+	if x != nil {
+		return x.Mac
+	}
+	return ""
 }
 
 type NetworkState struct {
@@ -510,7 +521,12 @@ type NetworkInterfaceSetRequest struct {
 	Ips   []string `protobuf:"bytes,6,rep,name=ips,proto3" json:"ips,omitempty"`
 	// 0 表示不設定。bridge 的 MTU 會先套到每個 port 再套到 bridge；bridge 不設 MTU
 	// 時 bridge 與 port 都不碰。vlan 不可大於 parent。
-	Mtu           int32 `protobuf:"varint,7,opt,name=mtu,proto3" json:"mtu,omitempty"`
+	Mtu int32 `protobuf:"varint,7,opt,name=mtu,proto3" json:"mtu,omitempty"`
+	// bridge 用：bridge 的 MAC，寫法 aa:bb:cc:dd:ee:ff，大小寫都收、存成小寫。必須是
+	// 單播、不可全 0，不可與另一個 bridge 相同。空 = 不指定：新的 bridge（含從 vlan
+	// 改成 bridge）產生隨機值，既有的 bridge 維持原本的。改既有 bridge 的 MAC 直接設
+	// 在裝置上，不刪掉重建。vlan 帶了回 InvalidArgument。
+	Mac           string `protobuf:"bytes,8,opt,name=mac,proto3" json:"mac,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -592,6 +608,13 @@ func (x *NetworkInterfaceSetRequest) GetMtu() int32 {
 		return x.Mtu
 	}
 	return 0
+}
+
+func (x *NetworkInterfaceSetRequest) GetMac() string {
+	if x != nil {
+		return x.Mac
+	}
+	return ""
 }
 
 type NetworkInterfaceRef struct {
@@ -3000,7 +3023,7 @@ const file_system_core_proto_rawDesc = "" +
 	"\x03dns\x18\x04 \x01(\v2\x1b.systemcore.api.v1.DNSStateR\x03dns\x12<\n" +
 	"\bhostname\x18\x05 \x01(\v2 .systemcore.api.v1.HostnameStateR\bhostname\x12<\n" +
 	"\btimezone\x18\x06 \x01(\v2 .systemcore.api.v1.TimezoneStateR\btimezone\x12<\n" +
-	"\bservices\x18\a \x03(\v2 .systemcore.api.v1.ServiceStatusR\bservices\"\x9e\x04\n" +
+	"\bservices\x18\a \x03(\v2 .systemcore.api.v1.ServiceStatusR\bservices\"\xb0\x04\n" +
 	"\x10NetworkInterface\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x16\n" +
 	"\x06device\x18\x02 \x01(\tR\x06device\x12\x10\n" +
@@ -3023,7 +3046,8 @@ const file_system_core_proto_rawDesc = "" +
 	"\n" +
 	"ip_forward\x18\x10 \x01(\rH\x00R\tipForward\x88\x01\x01\x12 \n" +
 	"\taccept_ra\x18\x11 \x01(\rH\x01R\bacceptRa\x88\x01\x01\x12&\n" +
-	"\fdisable_ipv6\x18\x12 \x01(\rH\x02R\vdisableIpv6\x88\x01\x01B\r\n" +
+	"\fdisable_ipv6\x18\x12 \x01(\rH\x02R\vdisableIpv6\x88\x01\x01\x12\x10\n" +
+	"\x03mac\x18\x13 \x01(\tR\x03macB\r\n" +
 	"\v_ip_forwardB\f\n" +
 	"\n" +
 	"_accept_raB\x0f\n" +
@@ -3040,7 +3064,7 @@ const file_system_core_proto_rawDesc = "" +
 	"\rdiscover_hide\x18\x04 \x03(\tR\fdiscoverHide\">\n" +
 	"\x10NetworkKindLimit\x12\x10\n" +
 	"\x03max\x18\x01 \x01(\rR\x03max\x12\x18\n" +
-	"\acontrol\x18\x02 \x01(\bR\acontrol\"\xaf\x01\n" +
+	"\acontrol\x18\x02 \x01(\bR\acontrol\"\xc1\x01\n" +
 	"\x1aNetworkInterfaceSetRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x12\n" +
 	"\x04kind\x18\x02 \x01(\tR\x04kind\x12\x16\n" +
@@ -3048,7 +3072,8 @@ const file_system_core_proto_rawDesc = "" +
 	"\avlan_id\x18\x04 \x01(\rR\x06vlanId\x12\x14\n" +
 	"\x05ports\x18\x05 \x03(\tR\x05ports\x12\x10\n" +
 	"\x03ips\x18\x06 \x03(\tR\x03ips\x12\x10\n" +
-	"\x03mtu\x18\a \x01(\x05R\x03mtu\")\n" +
+	"\x03mtu\x18\a \x01(\x05R\x03mtu\x12\x10\n" +
+	"\x03mac\x18\b \x01(\tR\x03mac\")\n" +
 	"\x13NetworkInterfaceRef\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\"\xd2\x01\n" +
 	" NetworkInterfaceKernelSetRequest\x12\x12\n" +

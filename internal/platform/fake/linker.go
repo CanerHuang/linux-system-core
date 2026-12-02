@@ -3,6 +3,7 @@ package fake
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/netip"
 	"slices"
 	"sync"
@@ -25,6 +26,12 @@ import (
 // parent's MTU, cannot be raised above it (ERANGE), and is pulled down when
 // the parent is lowered below it; a bridge follows the smallest MTU of its
 // ports until its own MTU is set, and then keeps that.
+//
+// Link-layer addresses too: a link from AddLink has one of its own, which is
+// also its permanent address; a VLAN takes its parent's; a bridge created
+// without one follows the smallest address among its ports, and one created
+// with an address, or given one by LinkSetMAC, keeps it. A multicast or
+// all-zero address is refused with EADDRNOTAVAIL.
 type Linker struct {
 	// Fail makes the named operation ("addr add", "route del", ...) return
 	// the error instead of doing anything.
@@ -37,21 +44,25 @@ type Linker struct {
 	calls    []string
 	watchers []*watcher
 	lastIdx  int
-	// fixedMTU holds the bridges whose MTU has been set by hand.
+	// fixedMTU holds the bridges whose MTU has been set by hand, fixedMAC
+	// the bridges whose address has.
 	fixedMTU map[int]bool
+	fixedMAC map[int]bool
 	// conf is /proc/sys/net/*/conf, by "all", "default" and device name.
 	conf map[string]map[platform.ConfParam]int
 }
 
 var _ platform.Linker = (*Linker)(nil)
 
-// AddLink creates a link that is down, with MTU 1500 and carrier present.
-// Indexes are never reused, as in the kernel, so a link removed and added
-// again comes back with a new one.
+// AddLink creates a link that is down, with MTU 1500 and carrier present, and
+// an address of its own, 52:54:00:00:xx:xx from its index, which is also its
+// permanent one. Indexes are never reused, as in the kernel, so a link removed
+// and added again comes back with a new one.
 func (f *Linker) AddLink(name string) platform.Link {
 	f.mu.Lock()
 	f.lastIdx++
-	l := platform.Link{Index: f.lastIdx, Name: name, Flags: unix.IFF_LOWER_UP, MTU: 1500}
+	mac := macOf(0x52, f.lastIdx)
+	l := platform.Link{Index: f.lastIdx, Name: name, Flags: unix.IFF_LOWER_UP, MTU: 1500, MAC: mac, PermMAC: mac}
 	f.links = append(f.links, l)
 	f.bornLocked(name)
 	f.mu.Unlock()
@@ -64,7 +75,7 @@ func (f *Linker) AddLink(name string) platform.Link {
 func (f *Linker) AddVirtualLink(name, kind string) platform.Link {
 	f.mu.Lock()
 	f.lastIdx++
-	l := platform.Link{Index: f.lastIdx, Name: name, Kind: kind, Flags: unix.IFF_LOWER_UP, MTU: 1500}
+	l := platform.Link{Index: f.lastIdx, Name: name, Kind: kind, Flags: unix.IFF_LOWER_UP, MTU: 1500, MAC: macOf(0x0a, f.lastIdx)}
 	f.links = append(f.links, l)
 	f.bornLocked(name)
 	f.mu.Unlock()
@@ -109,6 +120,7 @@ func (f *Linker) delLocked(index int) []platform.LinkEvent {
 	})
 	f.dropLocked(index, true)
 	delete(f.fixedMTU, index)
+	delete(f.fixedMAC, index)
 	delete(f.conf, gone.Name)
 	return append(evs, platform.LinkEvent{Deleted: true, Link: gone})
 }
@@ -147,6 +159,44 @@ func (f *Linker) followPortsLocked(bridge int) {
 	if smallest != 0 {
 		br.MTU = smallest
 	}
+}
+
+// macOf is the address a link of this fake starts with: the first byte, then
+// 00:00:00 and the index.
+func macOf(first byte, index int) string {
+	return net.HardwareAddr{first, 0x54, 0, 0, byte(index >> 8), byte(index)}.String()
+}
+
+// followPortMACsLocked sets a bridge whose address was never set to the
+// smallest address among its ports, as the kernel does.
+func (f *Linker) followPortMACsLocked(bridge int) {
+	br := f.byIndexLocked(bridge)
+	if br == nil || br.Kind != "bridge" || f.fixedMAC[bridge] {
+		return
+	}
+	smallest := ""
+	for _, l := range f.links {
+		if l.MasterIndex == bridge && l.MAC != "" && (smallest == "" || l.MAC < smallest) {
+			smallest = l.MAC
+		}
+	}
+	if smallest != "" {
+		br.MAC = smallest
+	}
+}
+
+// usableMAC is what the kernel takes as a device's address: unicast and not
+// all zero.
+func usableMAC(mac net.HardwareAddr) bool {
+	if len(mac) == 0 || mac[0]&1 != 0 {
+		return false
+	}
+	for _, b := range mac {
+		if b != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // SetLink overwrites a link's state and emits the event a kernel would.
@@ -282,7 +332,7 @@ func (f *Linker) LinkAddVlan(name string, parentIndex, id int) error {
 	}
 	f.lastIdx++
 	l := platform.Link{Index: f.lastIdx, Name: name, Kind: "vlan", ParentIndex: parentIndex, VlanID: id,
-		MTU: parent.MTU, Flags: parent.Flags & unix.IFF_LOWER_UP}
+		MTU: parent.MTU, Flags: parent.Flags & unix.IFF_LOWER_UP, MAC: parent.MAC}
 	f.links = append(f.links, l)
 	f.bornLocked(name)
 	f.mu.Unlock()
@@ -290,7 +340,9 @@ func (f *Linker) LinkAddVlan(name string, parentIndex, id int) error {
 	return nil
 }
 
-func (f *Linker) LinkAddBridge(name string) error {
+// LinkAddBridge records "link add bridge <name>" whether or not mac is given;
+// LinkByName tells what address the bridge got.
+func (f *Linker) LinkAddBridge(name string, mac net.HardwareAddr) error {
 	f.mu.Lock()
 	if err := f.record("link add", "bridge "+name); err != nil {
 		f.mu.Unlock()
@@ -300,8 +352,19 @@ func (f *Linker) LinkAddBridge(name string) error {
 		f.mu.Unlock()
 		return fmt.Errorf("add bridge %s: %w", name, unix.EEXIST)
 	}
+	if mac != nil && !usableMAC(mac) {
+		f.mu.Unlock()
+		return fmt.Errorf("add bridge %s: %w", name, unix.EADDRNOTAVAIL)
+	}
 	f.lastIdx++
-	l := platform.Link{Index: f.lastIdx, Name: name, Kind: "bridge", MTU: 1500}
+	l := platform.Link{Index: f.lastIdx, Name: name, Kind: "bridge", MTU: 1500, MAC: macOf(0x1a, f.lastIdx)}
+	if mac != nil {
+		l.MAC = mac.String()
+		if f.fixedMAC == nil {
+			f.fixedMAC = map[int]bool{}
+		}
+		f.fixedMAC[l.Index] = true
+	}
 	f.links = append(f.links, l)
 	f.bornLocked(name)
 	f.mu.Unlock()
@@ -345,6 +408,37 @@ func (f *Linker) LinkSetMaster(index, masterIndex int) error {
 	ev := platform.LinkEvent{Link: *l}
 	f.followPortsLocked(was)
 	f.followPortsLocked(masterIndex)
+	f.followPortMACsLocked(was)
+	f.followPortMACsLocked(masterIndex)
+	f.mu.Unlock()
+	f.emit(ev)
+	return nil
+}
+
+// LinkSetMAC records "link mac <name> <address>".
+func (f *Linker) LinkSetMAC(index int, mac net.HardwareAddr) error {
+	f.mu.Lock()
+	if err := f.record("link mac", f.nameOf(index)+" "+mac.String()); err != nil {
+		f.mu.Unlock()
+		return err
+	}
+	l := f.byIndexLocked(index)
+	if l == nil {
+		f.mu.Unlock()
+		return fmt.Errorf("set link %d address: %w", index, unix.ENODEV)
+	}
+	if !usableMAC(mac) {
+		f.mu.Unlock()
+		return fmt.Errorf("set link %d address %s: %w", index, mac, unix.EADDRNOTAVAIL)
+	}
+	l.MAC = mac.String()
+	if l.Kind == "bridge" {
+		if f.fixedMAC == nil {
+			f.fixedMAC = map[int]bool{}
+		}
+		f.fixedMAC[index] = true
+	}
+	ev := platform.LinkEvent{Link: *l}
 	f.mu.Unlock()
 	f.emit(ev)
 	return nil

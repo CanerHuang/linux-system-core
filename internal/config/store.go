@@ -52,10 +52,13 @@ type Store struct {
 	setting     atomic.Pointer[Setting]
 	settingPath string
 
-	// backfilled names the services New added to the setting file, and
-	// backfillErr why writing them back failed. Neither stops the load; the
-	// daemon logs them.
+	// backfilled names the services New added to the setting file,
+	// filledMACs the bridges it gave a mac, seeded whether it wrote the file
+	// from [default_setting], and backfillErr why writing them back failed.
+	// None of them stops the load; the daemon logs them.
 	backfilled  []string
+	filledMACs  []string
+	seeded      bool
 	backfillErr error
 }
 
@@ -106,44 +109,58 @@ func loadParams(path string) (*Params, error) {
 }
 
 func (s *Store) loadOrSeedSetting() (*Setting, error) {
-	setting, missing, added, err := readSetting(s.params, s.settingPath)
+	r, err := readSetting(s.params, s.settingPath)
 	if err != nil {
 		return nil, err
 	}
-	if missing {
+	if r.missing {
 		return s.seedFromDefault()
 	}
-	if len(added) > 0 {
-		s.backfilled = added
-		s.backfillErr = s.persist(setting)
+	if len(r.services) > 0 || len(r.macs) > 0 {
+		s.backfilled, s.filledMACs = r.services, r.macs
+		s.backfillErr = s.persist(r.setting)
 	}
-	return setting, nil
+	return r.setting, nil
+}
+
+// readResult is a setting file as readSetting found it.
+type readResult struct {
+	setting *Setting
+	// missing reports that there is no file, and then setting is nil: New
+	// seeds one from [default_setting].
+	missing bool
+	// services are the ones backfillServices added, macs the bridges that
+	// got a random mac.
+	services, macs []string
 }
 
 // readSetting loads and validates the setting file at path, with the
-// services backfillServices adds, in memory only. missing reports that there
-// is no file, and then setting is nil: New seeds one from [default_setting].
-func readSetting(p *Params, path string) (setting *Setting, missing bool, added []string, err error) {
+// services backfillServices adds and a mac for every bridge that lacks one,
+// in memory only.
+func readSetting(p *Params, path string) (readResult, error) {
 	raw, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return nil, true, nil, nil
+		return readResult{missing: true}, nil
 	}
 	if err != nil {
-		return nil, false, nil, fmt.Errorf("read setting %q: %w", path, err)
+		return readResult{}, fmt.Errorf("read setting %q: %w", path, err)
 	}
-	setting = &Setting{}
+	setting := &Setting{}
 	var ps problems
 	complete, err := decodeStrict(raw, setting)
 	ps.add(within(fmt.Sprintf("parse setting %q", path), err))
 	if !complete {
-		return nil, false, nil, ps.err()
+		return readResult{}, ps.err()
 	}
-	added = p.backfillServices(setting)
+	r := readResult{setting: setting, services: p.backfillServices(setting)}
+	// The macs the file has are checked as written; the ones given here
+	// cannot clash with them.
 	ps.add(within(fmt.Sprintf("setting %q", path), setting.Validate(p)))
 	if err := ps.err(); err != nil {
-		return nil, false, nil, err
+		return readResult{}, err
 	}
-	return setting, false, added, nil
+	r.macs = setting.fillMACs()
+	return r, nil
 }
 
 // Inspection is both files as New would load them, read without New's
@@ -159,6 +176,10 @@ type Inspection struct {
 	// Backfill names the services New would copy into the setting file
 	// from [default_setting].
 	Backfill []string
+	// MACs names the bridges New would give a random mac and write it to
+	// the setting file: the ones without, or with SettingMissing every
+	// bridge of the seed.
+	MACs []string
 }
 
 // Inspect loads and validates both files as New does, and writes nothing:
@@ -171,14 +192,15 @@ func Inspect(paramsPath, settingPath string) (*Inspection, error) {
 		return nil, err
 	}
 	in := &Inspection{Params: p}
-	setting, missing, added, err := readSetting(p, settingPath)
+	r, err := readSetting(p, settingPath)
 	if err != nil {
 		return in, err
 	}
-	if missing {
-		setting = p.DefaultSetting.Clone()
+	if r.missing {
+		r.setting = p.DefaultSetting.Clone()
+		r.macs = r.setting.fillMACs()
 	}
-	in.Setting, in.SettingMissing, in.Backfill = setting, missing, added
+	in.Setting, in.SettingMissing, in.Backfill, in.MACs = r.setting, r.missing, r.services, r.macs
 	return in, nil
 }
 
@@ -190,6 +212,12 @@ func LoadParams(path string) (*Params, error) { return loadParams(path) }
 // in-memory setting has them either way; a failed write only means the next
 // start backfills again.
 func (s *Store) Backfilled() ([]string, error) { return s.backfilled, s.backfillErr }
+
+// FilledMACs reports which bridges New gave a random mac, and whether that
+// was because it wrote the setting file from [default_setting] rather than
+// because the file lacked them. A failed write is Backfilled's error; the
+// next start then gives them other ones.
+func (s *Store) FilledMACs() (bridges []string, seeded bool) { return s.filledMACs, s.seeded }
 
 // backfillServices gives every control = true service a setting block when
 // the setting has none, copied from [default_setting] (INV-05).
@@ -226,8 +254,12 @@ func (p *Params) backfillServices(s *Setting) []string {
 
 // seedFromDefault materialises [default_setting] onto disk. Params.Validate
 // already proved the seed is valid, so a failure here is a filesystem problem.
+//
+// Each bridge of the seed gets a random mac on the way: the params file is the
+// same on every box, and this is where a box's bridges get their own.
 func (s *Store) seedFromDefault() (*Setting, error) {
 	seed := s.params.DefaultSetting.Clone()
+	s.filledMACs, s.seeded = seed.fillMACs(), true
 	if err := s.persist(seed); err != nil {
 		return nil, fmt.Errorf("seed setting from [default_setting]: %w", err)
 	}
@@ -280,6 +312,9 @@ func (s *Store) SettingPath() string { return s.settingPath }
 // startup will converge the host back to the older on-disk values.
 //
 // apply may be nil for changes with no host-side effect.
+//
+// A bridge the change leaves without a mac — a new one, or one that was a
+// VLAN — gets a random one.
 func (s *Store) Update(mutate func(*Setting) error, apply func(*Setting) error) error {
 	if !s.mu.TryLock() {
 		return ErrBusy
@@ -290,6 +325,7 @@ func (s *Store) Update(mutate func(*Setting) error, apply func(*Setting) error) 
 	if err := mutate(next); err != nil {
 		return err
 	}
+	next.fillMACs()
 	if err := next.Validate(s.params); err != nil {
 		return invalid(within("validate", err))
 	}
@@ -323,11 +359,35 @@ func (s *Store) Hold(fn func(*Setting) error) error {
 }
 
 // ResetToDefault replaces the whole setting with the [default_setting] seed.
+// A bridge of the seed that the setting has too keeps the mac it has; the
+// others get a random one.
 func (s *Store) ResetToDefault(apply func(*Setting) error) error {
 	return s.Update(func(cur *Setting) error {
-		*cur = *s.params.DefaultSetting.Clone()
+		seed := s.params.DefaultSetting.Clone()
+		seed.takeMACs(cur)
+		*cur = *seed
 		return nil
 	}, apply)
+}
+
+// RenewMACs gives every bridge of the setting a new random mac, whatever it
+// had, and writes the setting file. It is for a setting that has come to
+// another machine. It returns the bridges, sorted.
+func (s *Store) RenewMACs() ([]string, error) {
+	var renewed []string
+	err := s.Update(func(cur *Setting) error {
+		for _, name := range cur.bridges() {
+			ifc := cur.Network.Interface[name]
+			ifc.MAC = ""
+			cur.Network.Interface[name] = ifc
+		}
+		renewed = cur.MissingMACs()
+		return nil
+	}, nil)
+	if err != nil {
+		return nil, err
+	}
+	return renewed, nil
 }
 
 // Export returns the setting file exactly as it is on disk. Reading the file
@@ -342,7 +402,8 @@ func (s *Store) Export() ([]byte, error) {
 }
 
 // Validate parses and validates a payload without writing or applying
-// anything, so a caller can dry-run an import.
+// anything, so a caller can dry-run an import. It checks what Import does
+// and gives no bridge a mac.
 func (s *Store) Validate(raw []byte) error {
 	_, err := s.parse(raw)
 	return err
@@ -350,8 +411,17 @@ func (s *Store) Validate(raw []byte) error {
 
 // Import replaces the entire setting file.
 //
-// The caller's exact bytes are what gets written, so a restored backup is
-// byte-identical to the one that was taken.
+// The macs of the payload's bridges are not taken: a bridge the setting has
+// by that name keeps its mac, and any other gets a random one, so a backup
+// from another box does not bring that box's addresses. A payload without a
+// bridge is written as the caller's exact bytes, so a restored backup is
+// byte-identical to the one that was taken; one with a bridge is written as
+// encoded here, with this box's macs.
+//
+// The payload is parsed before the writer lock is taken: a large one can take
+// a while, and other changes and the daemon's own converges (Hold) are not
+// held up by it, while a payload that does not parse is refused as invalid
+// whatever else is going on.
 func (s *Store) Import(raw []byte, apply func(*Setting) error) error {
 	setting, err := s.parse(raw)
 	if err != nil {
@@ -363,18 +433,32 @@ func (s *Store) Import(raw []byte, apply func(*Setting) error) error {
 	}
 	defer s.mu.Unlock()
 
+	// The macs taken come from the setting in force, which is valid, and the
+	// ones given avoid them, so the setting needs no second validation.
+	setting.takeMACs(s.setting.Load())
+	setting.fillMACs()
+
 	if apply != nil {
 		if err := apply(setting); err != nil {
 			return fmt.Errorf("apply: %w", err)
 		}
 	}
-	if err := platform.AtomicWrite(s.settingPath, raw, settingFileMode); err != nil {
+	if len(setting.bridges()) > 0 {
+		err = s.persist(setting)
+	} else {
+		err = platform.AtomicWrite(s.settingPath, raw, settingFileMode)
+	}
+	if err != nil {
 		return fmt.Errorf("persist: %w", err)
 	}
 	s.setting.Store(setting)
 	return nil
 }
 
+// parse decodes and validates a payload for Validate and Import. The macs
+// its bridges carry are checked on their own and then dropped, since they are
+// not taken, so two of them being the same is not a problem; the setting it
+// returns has bridges without a mac.
 func (s *Store) parse(raw []byte) (*Setting, error) {
 	if len(raw) == 0 {
 		return nil, invalid(fmt.Errorf("payload is empty"))
@@ -387,9 +471,10 @@ func (s *Store) parse(raw []byte) (*Setting, error) {
 		return nil, invalid(ps.err())
 	}
 	// An imported backup older than a service gets the same backfill as a
-	// file loaded at startup, in memory only: the file keeps the caller's
-	// exact bytes.
+	// file loaded at startup.
 	s.params.backfillServices(setting)
+	ps.add(within("validate", setting.checkGivenMACs()))
+	setting.clearMACs()
 	ps.add(within("validate", setting.Validate(s.params)))
 	if err := ps.err(); err != nil {
 		return nil, invalid(err)

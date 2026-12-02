@@ -38,6 +38,7 @@ func interfacesToPB(states []netctl.InterfaceState) []*api.NetworkInterface {
 			IpForward:   uint32Of(st.IPForward),
 			AcceptRa:    uint32Of(st.AcceptRA),
 			DisableIpv6: uint32Of(st.DisableIPv6),
+			Mac:         st.MAC,
 		}
 	}
 	return out

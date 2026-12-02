@@ -39,12 +39,24 @@ const shutdownGrace = 5 * time.Second
 // Run starts everything and blocks until ctx ends or a listener fails.
 func Run(ctx context.Context, store *config.Store) error {
 	p := store.Params()
-	if names, err := store.Backfilled(); len(names) > 0 {
+	names, backfillErr := store.Backfilled()
+	if len(names) > 0 {
 		ev := log.Warn().Strs("services", names)
-		if err != nil {
-			ev = ev.Err(err)
+		if backfillErr != nil {
+			ev = ev.Err(backfillErr)
 		}
 		ev.Msg("daemon: setting lacked these control = true services; filled them in from [default_setting]")
+	}
+	if bridges, seeded := store.FilledMACs(); len(bridges) > 0 {
+		ev := log.Warn()
+		if seeded {
+			ev = log.Info()
+		}
+		if backfillErr != nil {
+			ev = log.Error().Err(backfillErr)
+		}
+		ev.Strs("bridges", bridges).Bool("from_default_setting", seeded).
+			Msg("daemon: these bridges had no mac in the setting; each got a random one, written to the setting file")
 	}
 
 	ready := newReadiness(platform.NewNotifier(), processStart)
@@ -155,8 +167,11 @@ func Run(ctx context.Context, store *config.Store) error {
 	if err := services.Verify(ctx, store.Setting()); err != nil {
 		log.Error().Err(err).Msg("daemon: some enabled services have a unit systemctl cannot drive on this host")
 	}
+	// 3. A setting that has come to another machine gives its bridges new
+	//    macs before any of them is converged.
+	checkMachine(nl.LinkList, store, platform.NewNICRecord(p.Paths.StateDir))
 	ready.step("taking over the network")
-	// 3. Every declared NIC must exist before any network manager is
+	// 4. Every declared NIC must exist before any network manager is
 	//    stopped; TakeOver checks that first.
 	if err := net.TakeOver(ctx); err != nil {
 		return fmt.Errorf("network takeover: %w", err)

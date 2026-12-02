@@ -253,8 +253,8 @@ hide  = []
 # 整張表不寫 = max 0，不開放。
 #
 # vlan / bridge 由 netlink 建立，不需要 vlan、bridge-utils 套件。bridge 用核心的預設
-# 值：沒有開 STP，把接到同一台交換器的兩個 port 橋在一起會形成迴圈；MAC 取 port 中
-# 最小的那個。
+# 值：沒有開 STP，把接到同一台交換器的兩個 port 橋在一起會形成迴圈。bridge 的 MAC 是
+# setting 裡它的 mac（見 [default_setting] 的說明），不是 port 的。
 [network.vlan]
 max     = 16
 control = true
@@ -634,6 +634,27 @@ reboot        = true
 # vlan / bridge 的名稱是 1–15 字元的裝置名稱，不可以跟替代名稱相同，也不可以是替代
 # 名稱背後的原本名稱。名稱含 "." 時（如 eth0.100）TOML 的鍵要加引號。parent 是 bridge
 # 的 vlan 不能當 bridge 的 port；vlan 不能疊 vlan、bridge 不能當 port。
+#
+# bridge 的 MAC：setting 檔裡每個 bridge 都有 mac，這裡（[default_setting]）不可以寫
+# —— 這個檔案每一台都一樣，寫了就是每一台同一個 MAC，寫了拒絕載入，-check 也報。
+#   - setting 檔由這裡產生時，每個 bridge 各給一組隨機的 MAC（本地管理、單播，第二個
+#     字是 2 / 6 / a / e）寫進 setting 檔；之後重開機、daemon 重啟都不變。
+#   - setting 檔裡沒有 mac 的 bridge（舊版留下的、手改時拿掉的），啟動時補上隨機值並
+#     寫回；-check 只報告會補哪些。
+#   - 經 gRPC（NetworkInterfaceSet 的 mac）或 daemon 停著時手改 setting 都可以指定：
+#     六組兩位十六進位、冒號分隔，大小寫都收；必須是單播、不可全 0，兩個 bridge 不可
+#     相同，不一定要是本地管理的位址（可以填某張網卡的 MAC）。vlan 與實體網卡不可寫。
+#   - systemCore 建 bridge 時就帶這個 MAC，之後加減 port 都不變，udev 也不會改它；每次
+#     收斂都對一次，不一樣就設回去。主機上原本就有、被接管的 bridge 也換成這一組。
+#     改 MAC 不刪掉重建。MAC 一改，核心會清掉這個介面的鄰居紀錄、重新問 ARP，同網段
+#     的機器收到就更新；systemCore 不另外送 gratuitous ARP。IPv6 link-local 位址維持
+#     原本那一個，不跟著變。
+#   - 匯入（ConfigImport）與重置（ConfigResetToDefault）不採用內容裡的 mac：這一台的
+#     setting 有同名的 bridge 就沿用它的，沒有才產生。匯入有 bridge 的設定時，寫進
+#     setting 檔的是 systemCore 重新編碼的內容，註解與排版不保留。
+#   - state_dir 的 nics.toml 記這台實體網卡的永久位址。啟動時紀錄裡的網卡一張都不在
+#     （整顆硬碟或 VM 複製到另一台），就把所有 bridge 的 mac 重新產生（指定過的也一樣）
+#     並記一行 WARN。
 #
 # MTU 的規則：
 #   bridge  核心裡 bridge 與每個 port 的 MTU 是分開的，只改 bridge 的話，比 port 大的

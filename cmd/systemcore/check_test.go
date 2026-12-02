@@ -135,6 +135,49 @@ metric = 20
 	}
 }
 
+// TestCheckReportsBridgeMACs: a bridge without a mac is reported as getting
+// one at the start, and the file is not written; a mac in [default_setting]
+// is a problem.
+func TestCheckReportsBridgeMACs(t *testing.T) {
+	params := checkParams(t, nil)
+	withMAC := checkParams(t, func(s string) string {
+		return s + "\n[default_setting.network.interface.br9]\nkind = \"bridge\"\nips = []\nmac = \"02:00:00:00:00:09\"\n"
+	})
+	t.Chdir("../..")
+	setting := filepath.Join(t.TempDir(), "setting.toml")
+	body := `
+[hostname]
+hostname = "box"
+[timezone]
+timezone = "Asia/Taipei"
+[network.interface.mgmt]
+ips = ["192.168.1.41/24"]
+[network.interface.br0]
+kind = "bridge"
+ips = []
+[network.interface.br1]
+kind = "bridge"
+ips = []
+mac = "02:00:00:00:00:01"
+`
+	if err := os.WriteFile(setting, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lines, code := check(t, params, setting)
+	got := strings.Join(lines, "\n")
+	if code != 0 || !strings.Contains(got, "\nnote the start gives these bridges a random mac and writes it to the setting file: br0\n") {
+		t.Errorf("exit %d:\n%s", code, got)
+	}
+	if raw, _ := os.ReadFile(setting); string(raw) != body {
+		t.Error("-check wrote the setting back")
+	}
+
+	lines, code = check(t, withMAC, setting)
+	if got := strings.Join(lines, "\n"); code != 1 || !strings.Contains(got, "default_setting.network.interface.br9.mac: the params file cannot give a mac") {
+		t.Errorf("a mac in [default_setting]: exit %d:\n%s", code, got)
+	}
+}
+
 // TestCheckListsEveryProblem: the setting's problems and the host's come
 // out together, a line each, then how many; and still nothing is written.
 func TestCheckListsEveryProblem(t *testing.T) {

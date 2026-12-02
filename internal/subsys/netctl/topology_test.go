@@ -147,7 +147,7 @@ func TestCreatesVlansAndBridges(t *testing.T) {
 // longer follows its ports, so both are set, the ports first.
 func TestBridgeMTUGoesOnPortsFirst(t *testing.T) {
 	tp := newTopo(t)
-	if err := tp.nl.LinkAddBridge("br0"); err != nil {
+	if err := tp.nl.LinkAddBridge("br0", nil); err != nil {
 		t.Fatal(err)
 	}
 	_ = tp.nl.LinkSetMTU(tp.link(t, "br0").Index, 1400) // someone set it by hand

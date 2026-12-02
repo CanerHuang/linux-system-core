@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"slices"
 	"time"
@@ -415,20 +416,54 @@ func (r *run) adopt(m *member, link platform.Link, fits bool, want string) bool 
 	return true
 }
 
+// ensureBridge creates bridge m with the setting's mac in the same message,
+// so udev never gets to give it one of its own. A bridge that is there
+// already, one made before or one found on the host and taken on, gets the
+// setting's mac when it has another; that changes nothing else on it.
 func (r *run) ensureBridge(m *member) {
+	mac := wantMAC(m)
 	if link, ok := r.lookup(m); ok {
 		if !r.adopt(m, link, link.Kind == config.KindBridge, "a bridge") {
+			if !r.skip[m.name] {
+				r.bridgeMAC(m, link, mac)
+			}
 			return
 		}
 	} else if r.skip[m.name] {
 		return
 	}
-	if err := r.c.nl.LinkAddBridge(m.device); err != nil {
+	if err := r.c.nl.LinkAddBridge(m.device, mac); err != nil {
 		r.fail(m, opErr(m, "create bridge", err))
 		return
 	}
 	r.c.made[m.name] = true
-	log.Info().Str("interface", m.name).Msg("netctl: created bridge")
+	log.Info().Str("interface", m.name).Stringer("mac", mac).Msg("netctl: created bridge")
+}
+
+// wantMAC is the setting's mac for bridge m, nil when it has none.
+func wantMAC(m *member) net.HardwareAddr {
+	if m.want.MAC == "" {
+		return nil
+	}
+	mac, err := config.ParseMAC(m.want.MAC)
+	if err != nil {
+		return nil
+	}
+	return mac
+}
+
+// bridgeMAC gives bridge m the mac when it has another. A refusal is the
+// converge's error, and the bridge is converged all the same: it works with
+// whatever address it has.
+func (r *run) bridgeMAC(m *member, link platform.Link, mac net.HardwareAddr) {
+	if mac == nil || link.MAC == mac.String() {
+		return
+	}
+	if err := r.c.nl.LinkSetMAC(link.Index, mac); err != nil {
+		r.errs = append(r.errs, refused(m.name, "set the mac "+mac.String(), err))
+		return
+	}
+	log.Info().Str("interface", m.name).Str("from", link.MAC).Stringer("to", mac).Msg("netctl: bridge mac set")
 }
 
 func (r *run) ensureVlan(m *member) {

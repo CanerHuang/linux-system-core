@@ -14,7 +14,8 @@
 #                     nothing configures the network unless something else
 #                     has been set up to. The takeover record stays, and the
 #                     end says what is still taken over and how to give it
-#                     back later
+#                     back later. The NIC record (nics.toml) is removed
+#                     either way
 #   --yes             answer yes to every question
 #   -h, --help        this text
 #
@@ -34,6 +35,9 @@ source "$(dirname "$0")/lib/common.sh"
 NO_BACKUP=0
 KEEP_TAKEOVER=0
 STATE_DIR=""
+# The record of this host's NICs in the state directory (systemcore keeps it
+# to tell a copied disk from the machine it was made on).
+NIC_RECORD="nics.toml"
 
 usage() {
     sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
@@ -86,6 +90,9 @@ confirm_removal() {
     local record="${STATE_DIR}/takeover.toml" also=""
     if [ -f "${record}" ] && [ "${KEEP_TAKEOVER}" = 0 ]; then
         also=", the takeover record ${record}"
+    fi
+    if [ -f "${STATE_DIR}/${NIC_RECORD}" ]; then
+        also="${also}, the NIC record ${STATE_DIR}/${NIC_RECORD}"
     fi
     info "removes: ${UNIT}, ${UNIT_FILE}, ${PREFIX}/running and ${PREFIX}/.prev (the programs, the params file, the setting, the log),"
     info "  ${BIN_DIR}/systemcorectl, ${LOGROTATE_FILE}${also}"
@@ -145,6 +152,12 @@ remove_files() {
     if [ -e "${LOGROTATE_FILE}" ]; then
         rm -f "${LOGROTATE_FILE}"
         info "removed ${LOGROTATE_FILE}"
+    fi
+    # The NIC record is of no use without systemcore, so it goes whether or
+    # not the takeover is kept; an install after this one starts without.
+    if [ -e "${STATE_DIR}/${NIC_RECORD}" ]; then
+        rm -f "${STATE_DIR}/${NIC_RECORD}"
+        info "removed ${STATE_DIR}/${NIC_RECORD}"
     fi
     if [ "${KEEP_TAKEOVER}" = 1 ]; then
         if [ -e "${STATE_DIR}/takeover.toml" ]; then

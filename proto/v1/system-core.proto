@@ -154,11 +154,17 @@ service SystemCoreAPI {
 
   // ---- 設定備份 ----
   rpc ConfigExport   (google.protobuf.Empty) returns (ConfigBlob);
-  // ConfigValidate 只做解析與驗證，不寫檔也不套用。匯入前的試跑。
+  // ConfigValidate 只做解析與驗證，不寫檔也不套用，也不產生 bridge 的 mac。匯入前的
+  // 試跑，檢查的與 ConfigImport 相同。
   rpc ConfigValidate (ConfigBlob)            returns (google.protobuf.Empty);
-  // ConfigImport 整檔取代可寫設定，並重新收斂所有子系統。
+  // ConfigImport 整檔取代可寫設定，並重新收斂所有子系統。內容裡 bridge 的 mac 只
+  // 檢查單一個值的寫法與「只有 bridge 能寫」，不採用：目前的 setting 有同名的
+  // bridge 就沿用它的 mac，沒有就產生隨機值。內容沒有 bridge 時原封不動寫進檔案；
+  // 有 bridge 時寫進檔案的是重新編碼的內容（含這一台的 mac），註解與排版不保留。
   rpc ConfigImport   (ConfigBlob)            returns (google.protobuf.Empty);
   // ConfigResetToDefault 把可寫設定還原成 systemcore.toml 的 [default_setting]。
+  // [default_setting] 的 bridge，目前的 setting 有同名的 bridge 就沿用它的 mac，
+  // 沒有就產生隨機值。
   rpc ConfigResetToDefault (google.protobuf.Empty) returns (google.protobuf.Empty);
 
   // ---- 重置 ----
@@ -239,6 +245,10 @@ message NetworkInterface {
   optional uint32 ip_forward   = 16;
   optional uint32 accept_ra    = 17;
   optional uint32 disable_ipv6 = 18;
+  // 核心回報的實際 MAC，小寫、冒號分隔，每一種介面都有；裝置不在、或裝置沒有
+  // link-layer 位址（如 tun）時為空。bridge 的設定值在收斂成功時與這裡相同，
+  // 設定值本身看 ConfigExport。
+  string mac = 19;
 }
 
 message NetworkState {
@@ -277,6 +287,11 @@ message NetworkInterfaceSetRequest {
   // 0 表示不設定。bridge 的 MTU 會先套到每個 port 再套到 bridge；bridge 不設 MTU
   // 時 bridge 與 port 都不碰。vlan 不可大於 parent。
   int32 mtu = 7;
+  // bridge 用：bridge 的 MAC，寫法 aa:bb:cc:dd:ee:ff，大小寫都收、存成小寫。必須是
+  // 單播、不可全 0，不可與另一個 bridge 相同。空 = 不指定：新的 bridge（含從 vlan
+  // 改成 bridge）產生隨機值，既有的 bridge 維持原本的。改既有 bridge 的 MAC 直接設
+  // 在裝置上，不刪掉重建。vlan 帶了回 InvalidArgument。
+  string mac = 8;
 }
 
 message NetworkInterfaceRef {

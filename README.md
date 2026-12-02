@@ -30,6 +30,11 @@ apt install systemd iptables tzdata openssh-server snmpd systemd-timesyncd
 - **`systemd-timesyncd`**：Ubuntu 預裝；Debian 12 標準安裝有，精簡安裝（例如實驗室的 Proxmox VM）可能沒有，要自己裝。它跟 `chrony`、`ntpsec`、`ntp` 在套件層互斥（都提供 `time-daemon`），裝它會移除已裝的另一套。unit 有 `ConditionVirtualization=!container`，在 LXC / Docker 容器裡不會跑，時間由宿主機負責。
 - **`iptables` 要 nf_tables 後端**：Debian 12 與 Ubuntu 22.04 / 24.04 的 `iptables` 套件預設就是（`iptables -V` 顯示 `nf_tables`）。核心模組由 iptables 自己載入，不用另外處理。
 - **VLAN 與 bridge**：由 netlink 建立，不需要 `vlan`、`bridge-utils` 套件；`8021q` 與 `bridge` 核心模組由核心在建立第一個裝置時自動載入。bridge 用核心預設值，沒有開 STP：把接到同一台交換器的兩個 port 橋在一起會形成迴圈。
+- **bridge 的 MAC**：每個 bridge 的 MAC 都在 setting 的 `mac`，沒指定時是 systemCore 產生的隨機值（本地管理、單播），每台不同，重開機不變。建立 bridge 時就帶上，所以 udev 的 `MACAddressPolicy=persistent`（依 machine-id 與名稱產生，同一個映像檔裝出來的機器會一樣）不會改它；主機上原本就有、被接管的 bridge 也換成這一組。寫法與規則見 `conf/systemcore.toml` 的 `[default_setting]` 說明；`systemcorectl network -o wide` 的 MAC 欄是核心上的實際值。
+  - 改 MAC（`NetworkInterfaceSet` 帶 `mac`）直接設在裝置上，不刪掉重建，port 與位址不動。MAC 一改，核心會清掉這個介面的鄰居紀錄、重新問 ARP，同網段的機器收到就更新（實測 0.1–2 秒，ping、TCP、SSH、gRPC 兩個方向都沒有中斷）；systemCore 不另外送 gratuitous ARP。
+  - 改 MAC 之後，bridge 的 IPv6 link-local 位址維持原本那一個，不跟著變。
+  - 匯入與 `ConfigResetToDefault` 不採用內容裡的 `mac`：這一台已經有同名的 bridge 就沿用它的，沒有才產生。
+  - `state_dir/nics.toml` 記下這台實體網卡的永久位址。整顆硬碟或 VM 複製到另一台時，第一次啟動發現紀錄裡的網卡一張都不在，就把所有 bridge 的 `mac` 重新產生（指定過的也一樣，分不出來）並記一行 WARN。只少了幾張網卡不算；一張有永久位址的實體網卡都沒有時不判斷。
 - **接管對象**：systemCore 開始設定網卡前，依 `conf/systemcore.toml` 的 `[network.takeover.*]` 讓其他會動網卡的程式停手（disable 或 mask，正在跑的可以順便停掉）；樣板形式的 unit（例如 `ifup@.service`）對每張受管的網卡各套用一次。出廠清單涵蓋目標發行版常見的幾個：Debian 12 的 `networking.service`（ifupdown）與 `ifup@.service`（ifupdown 的 hotplug），Ubuntu 22.04 / 24.04 的 `systemd-networkd.service`（netplan 的後端），以及桌面版常見的 `NetworkManager.service`（舊版發行版叫 `network-manager.service`）。機器上還有別的（例如 `dhcpcd.service`、`connman.service`）就自己加一項；整段不寫 = 什麼都不接管，啟動時記一行 WARN。
 - **主備路由**：同一個目的地的多條路由用 `metric` 排先後，只決定優先順序。主線的介面被停用時會改走備援；主線只是拔線時，要 `[network.kernel]` 的 `ignore_routes_with_linkdown = 1` 才會改走備援；上游不通時核心仍然往主線送，systemCore 不做線路偵測。
 - **核心的網路參數（`/proc/sys/net`）**：分兩類。唯讀檔 `[network.kernel]` 的四項（`ipv6_forwarding`、`rp_filter`、`ignore_routes_with_linkdown`、`keep_addr_on_down`）改變的是整台設備的功能，一台一個值，由出廠的人決定；setting 介面條目上的三項（`ip_forward`、`accept_ra`、`disable_ipv6`）是每張介面各自的，使用者可以經 gRPC 的 `NetworkInterfaceKernelSet` 改。值就是核心的數字。
@@ -159,7 +164,7 @@ systemCore 的 unit 是 `Type=notify`，daemon 在**服務以外的步驟都做�
   2. 把唯讀檔、setting 與接管紀錄打包到 `/root/backup/systemcore-<日期>.tar.gz`（`--no-backup` 略過）。
   3. 停止並 disable 服務。
   4. 執行 `systemcore -release`，交還網路。
-  5. 刪掉 unit、安裝目錄（`<prefix>/running` 與 `.prev`）、`/usr/local/bin/systemcorectl`、logrotate 檔與接管紀錄。
+  5. 刪掉 unit、安裝目錄（`<prefix>/running` 與 `.prev`）、`/usr/local/bin/systemcorectl`、logrotate 檔、接管紀錄與網卡紀錄（`state_dir/nics.toml`）。
   6. 提示重開機。
   `-release` 沒有做完時，腳本會重新 enable 並啟動 systemcore，什麼都不刪：開機時一定要有東西在管網路。
 - **`systemcore -release --config <唯讀檔>`**：照 `state_dir/takeover.toml` 交還網路，產品自己的移除腳本也可以直接用。它只還原「開機時由誰管網路」，不啟動任何網路管理程式，也不動當下的位址、路由與防火牆：
@@ -170,11 +175,16 @@ systemCore 的 unit 是 `Type=notify`，daemon 在**服務以外的步驟都做�
   - 做完刪掉紀錄；有一項失敗就保留紀錄，結束碼 1，修好後再跑一次即可。daemon 還在跑時會提醒先停掉它。
 - **要重開機才算完全交還**。在重開機之前，位址、路由、防火牆規則與核心參數都維持 systemCore 最後設的值；重開機之後，網路由交還的管理程式照它自己的設定檔設定，位址是 `/etc/network/interfaces`、netplan 或 NetworkManager 裡寫的，不是 systemCore 最後設的值。重開機前請先確認那些檔案裡有這台需要的位址。
 - **不還原的**：hostname、時區、受管服務的設定檔與啟停狀態、`resolv.conf` 的內容。systemCore 沒有記下它們原本的值，而且這些是主機現在正在用的設定。
-- **`--keep-takeover`**：不交還網路，systemCore 停掉的網路管理程式維持停用。重開機後就沒有東西會設定網路，除非另外安排好了。接管紀錄（`state_dir/takeover.toml`）會留著，結尾會列出紀錄裡還接管著的 unit，以及每一個要怎麼交還（mask 的用 `systemctl unmask`，disable 的用 `systemctl enable`）。要交還時，可以再裝一次 systemCore 後跑 `uninstall.sh` 或 `systemcore -release`，也可以照那幾行指令手動處理。紀錄一定要留著：再裝一次時 unit 已經是 masked／disabled，新的 daemon 不會再記；紀錄不見的話，disable 型的 unit 原本是不是 enabled 就無從得知。
+- **`--keep-takeover`**：不交還網路，systemCore 停掉的網路管理程式維持停用。重開機後就沒有東西會設定網路，除非另外安排好了。網卡紀錄照樣刪掉。接管紀錄（`state_dir/takeover.toml`）會留著，結尾會列出紀錄裡還接管著的 unit，以及每一個要怎麼交還（mask 的用 `systemctl unmask`，disable 的用 `systemctl enable`）。要交還時，可以再裝一次 systemCore 後跑 `uninstall.sh` 或 `systemcore -release`，也可以照那幾行指令手動處理。紀錄一定要留著：再裝一次時 unit 已經是 masked／disabled，新的 daemon 不會再記；紀錄不見的話，disable 型的 unit 原本是不是 enabled 就無從得知。
 - 交還網路的流程只在 Debian 12（ifupdown）實機驗證過。Ubuntu（netplan 的 `systemd-networkd`、`systemd-resolved`）的部分只有單元測試。
 
 ## 升級注意
 
+- **bridge 的 MAC 會變一次**：升級後第一次啟動，setting 檔會被補上每個 bridge 的 `mac`（隨機值）並寫回，bridge 的 MAC 跟著變一次。核心會重新問 ARP，同網段的機器收到就更新，實測連線沒有中斷（見上面「bridge 的 MAC」）。要用原本的 MAC，升級後用 `NetworkInterfaceSet` 把它指定回去。`update.sh` 先跑的新版 `-check` 會列出會補 `mac` 的 bridge，不寫檔。
+- **唯讀檔的 `[default_setting]` 不可以寫 `mac`**：寫了載入失敗。
+- **匯入有 bridge 的設定後，setting 檔是 systemCore 重新編碼的**：註解與排版不保留，之後匯出的內容和當初匯入的不同（`mac` 是這一台的）。沒有 bridge 的匯入照舊原封不動寫進檔案。
+- **退回舊版**：舊版不認得 `mac`，只要設定裡有 bridge，`update.sh --rollback` 的舊版 `-check` 就會拒絕現在的 setting，改用升級前留下的唯讀檔與 setting（要確認，升級後改過的設定會丟掉）。
+- **整顆硬碟複製到另一台**：bridge 的 MAC 會在那一台第一次啟動時重新產生（見上面「bridge 的 MAC」）。setting 裡分不出某個 `mac` 是指定的還是產生的。
 - **本機開放埠的來源清單意思反過來了**：`[firewall.input.*]` 的 `sources` 空清單（或不寫）原本是「這個埠關閉」，現在是「不限來源」，IPv4 與 IPv6 都放行；全檔的來源清單都是這個意思。舊 setting 裡啟用而 `sources` 是空的 input 規則，升級後會對所有來源開放，啟動時每條記一行 WARN。要關一個埠就把那條規則停用（`enabled = false`）。出廠值每一條都明寫 `0.0.0.0/0`，不受影響。
 - **`FirewallRuleSet` 多了 `interfaces`**：跟 `sources` 一樣整份取代。沒帶這個欄位的舊呼叫端等於送空清單（允許的全部），會把使用者先前設的介面限制清掉。
 - **同一個目的地的多條路由要寫 metric**：setting 的 `[[route]]` 多了 `metric`。同一個 destination 有兩條以上而沒寫 metric（或 metric 相同）的舊 setting 會載入失敗，要先替每一條補上不同的 metric（數字小的優先）；只有一條的不用改。這種設定在舊版裡第二條本來就裝不進核心。
@@ -182,7 +192,7 @@ systemCore 的 unit 是 `Type=notify`，daemon 在**服務以外的步驟都做�
 - **`firewall on` 不等於有保護**：開機時有規則裝不上，新版會略過那幾條，其餘照裝。升級後用 `systemcorectl firewall` 或 `systemcorectl status` 看實際狀態與沒裝上的規則。
 - **設定檔的巢狀上限是 32 層**：一個 key（含表格標題）超過 32 段，或陣列與 inline table 疊超過 32 層，載入設定、`-check`、gRPC 都回錯，訊息帶行號；正常的設定不到 10 層，不受影響。
 - **語法與型別錯誤的用字隨 TOML 函式庫升級而變**：`line N, column M:` 的格式與一次列出所有錯誤都不變；型別錯誤多了鍵名。有比對訊息字串的程式要注意。
-- **接受 TOML 1.1 的寫法**：inline table 可以換行、結尾可以有逗號，字串可以寫 `\xHH`。用了這些寫法的設定檔舊版讀不了，退回舊版前要先改回來，或讓 daemon 經 API 改一次設定，把檔案重新寫過（匯入會照原樣寫進 setting 檔，不會重新寫）。
+- **接受 TOML 1.1 的寫法**：inline table 可以換行、結尾可以有逗號，字串可以寫 `\xHH`。用了這些寫法的設定檔舊版讀不了，退回舊版前要先改回來，或讓 daemon 經 API 改一次設定，把檔案重新寫過（沒有 bridge 的匯入會照原樣寫進 setting 檔，不會重新寫）。
 - **unit 的型態與順序改了**：unit 是 `Type=notify`，排在 `network.target`、`network-online.target` 之前（見「開機順序」），不再等 `network-online.target`。`update.sh` 會換掉 unit 檔；退回舊版時 unit 跟著換回。自己寫的 unit 若有 `Before=systemcore.service` 或假設它「一啟動就算好了」，要檢查順序；`systemctl start`／`restart` 現在會等到就緒才返回。
 - **接管對象搬進唯讀檔**：原本寫死在程式裡的五項變成 `[network.takeover.*]`，出廠檔照舊列著，行為不變。用自己的唯讀檔時要把這一段加上，否則 systemCore 不接管任何網路管理程式（啟動時會記 WARN）。
 - **接管紀錄**：這一版開始，daemon 接管網路時會把它 mask、disable 的 unit 與換掉的 `resolv.conf` 連結記在 `[paths] state_dir`（預設 `/var/lib/systemcore`，唯讀檔不用加這一行）；目錄要可以寫，寫不進去時接管會停下、daemon 不啟動，`systemcore -check` 會先檢查。前一版做的接管沒有紀錄，`systemcore -release` 對它們的處理見上面的「移除」。

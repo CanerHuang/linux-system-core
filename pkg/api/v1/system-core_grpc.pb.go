@@ -209,11 +209,17 @@ type SystemCoreAPIClient interface {
 	ServiceListStream(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ServiceListResponse], error)
 	// ---- 設定備份 ----
 	ConfigExport(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*ConfigBlob, error)
-	// ConfigValidate 只做解析與驗證，不寫檔也不套用。匯入前的試跑。
+	// ConfigValidate 只做解析與驗證，不寫檔也不套用，也不產生 bridge 的 mac。匯入前的
+	// 試跑，檢查的與 ConfigImport 相同。
 	ConfigValidate(ctx context.Context, in *ConfigBlob, opts ...grpc.CallOption) (*emptypb.Empty, error)
-	// ConfigImport 整檔取代可寫設定，並重新收斂所有子系統。
+	// ConfigImport 整檔取代可寫設定，並重新收斂所有子系統。內容裡 bridge 的 mac 只
+	// 檢查單一個值的寫法與「只有 bridge 能寫」，不採用：目前的 setting 有同名的
+	// bridge 就沿用它的 mac，沒有就產生隨機值。內容沒有 bridge 時原封不動寫進檔案；
+	// 有 bridge 時寫進檔案的是重新編碼的內容（含這一台的 mac），註解與排版不保留。
 	ConfigImport(ctx context.Context, in *ConfigBlob, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// ConfigResetToDefault 把可寫設定還原成 systemcore.toml 的 [default_setting]。
+	// [default_setting] 的 bridge，目前的 setting 有同名的 bridge 就沿用它的 mac，
+	// 沒有就產生隨機值。
 	ConfigResetToDefault(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// ---- 重置 ----
 	ResetList(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*ResetListResponse, error)
@@ -857,11 +863,17 @@ type SystemCoreAPIServer interface {
 	ServiceListStream(*emptypb.Empty, grpc.ServerStreamingServer[ServiceListResponse]) error
 	// ---- 設定備份 ----
 	ConfigExport(context.Context, *emptypb.Empty) (*ConfigBlob, error)
-	// ConfigValidate 只做解析與驗證，不寫檔也不套用。匯入前的試跑。
+	// ConfigValidate 只做解析與驗證，不寫檔也不套用，也不產生 bridge 的 mac。匯入前的
+	// 試跑，檢查的與 ConfigImport 相同。
 	ConfigValidate(context.Context, *ConfigBlob) (*emptypb.Empty, error)
-	// ConfigImport 整檔取代可寫設定，並重新收斂所有子系統。
+	// ConfigImport 整檔取代可寫設定，並重新收斂所有子系統。內容裡 bridge 的 mac 只
+	// 檢查單一個值的寫法與「只有 bridge 能寫」，不採用：目前的 setting 有同名的
+	// bridge 就沿用它的 mac，沒有就產生隨機值。內容沒有 bridge 時原封不動寫進檔案；
+	// 有 bridge 時寫進檔案的是重新編碼的內容（含這一台的 mac），註解與排版不保留。
 	ConfigImport(context.Context, *ConfigBlob) (*emptypb.Empty, error)
 	// ConfigResetToDefault 把可寫設定還原成 systemcore.toml 的 [default_setting]。
+	// [default_setting] 的 bridge，目前的 setting 有同名的 bridge 就沿用它的 mac，
+	// 沒有就產生隨機值。
 	ConfigResetToDefault(context.Context, *emptypb.Empty) (*emptypb.Empty, error)
 	// ---- 重置 ----
 	ResetList(context.Context, *emptypb.Empty) (*ResetListResponse, error)

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"time"
 
@@ -33,6 +34,14 @@ type Link struct {
 	VlanID int
 	// MasterIndex is IFLA_MASTER: the bridge this link is a port of, or 0.
 	MasterIndex int
+	// MAC is IFLA_ADDRESS, the link-layer address the device has now, in
+	// lowercase hex separated by colons; empty for a device without one,
+	// such as a tun.
+	MAC string
+	// PermMAC is IFLA_PERM_ADDRESS, the address the hardware came with, in
+	// the same form. The kernel sends it only for a device that has one: a
+	// NIC, not a bridge, a veth or a VLAN.
+	PermMAC string
 }
 
 // Loopback is IFF_LOOPBACK.
@@ -156,8 +165,14 @@ type Linker interface {
 	LinkSetMTU(index, mtu int) error
 	// LinkAddVlan creates a VLAN, down, on the link parentIndex.
 	LinkAddVlan(name string, parentIndex, id int) error
-	// LinkAddBridge creates a bridge, down, with the kernel's defaults.
-	LinkAddBridge(name string) error
+	// LinkAddBridge creates a bridge, down, with the kernel's defaults. A
+	// mac is the bridge's address from the start, set in the same message,
+	// so nothing — udev's MACAddressPolicy among others — changes it after;
+	// nil leaves it to the kernel.
+	LinkAddBridge(name string, mac net.HardwareAddr) error
+	// LinkSetMAC sets a link's link-layer address. A bridge takes it while
+	// up, and its ports stay as they are.
+	LinkSetMAC(index int, mac net.HardwareAddr) error
 	// LinkDel deletes a link. VLANs on it go with it, and a bridge's ports
 	// are released.
 	LinkDel(index int) error
@@ -314,6 +329,10 @@ func parseLink(b []byte) (Link, error) {
 			l.ParentIndex = int(int32(ad.Uint32()))
 		case unix.IFLA_MASTER:
 			l.MasterIndex = int(ad.Uint32())
+		case unix.IFLA_ADDRESS:
+			l.MAC = net.HardwareAddr(ad.Bytes()).String()
+		case unix.IFLA_PERM_ADDRESS:
+			l.PermMAC = net.HardwareAddr(ad.Bytes()).String()
 		case unix.IFLA_LINKINFO:
 			ad.Nested(func(nad *netlink.AttributeDecoder) error {
 				parseLinkInfo(nad, &l)
@@ -400,9 +419,12 @@ func (n *Netlink) LinkAddVlan(name string, parentIndex, id int) error {
 	return nil
 }
 
-func (n *Netlink) LinkAddBridge(name string) error {
+func (n *Netlink) LinkAddBridge(name string, mac net.HardwareAddr) error {
 	data, err := encodeAttrs(ifinfomsg(0, 0, 0), func(ae *netlink.AttributeEncoder) {
 		ae.String(unix.IFLA_IFNAME, name)
+		if mac != nil {
+			ae.Bytes(unix.IFLA_ADDRESS, mac)
+		}
 		ae.Nested(unix.IFLA_LINKINFO, func(nae *netlink.AttributeEncoder) error {
 			nae.String(unix.IFLA_INFO_KIND, "bridge")
 			return nil
@@ -413,6 +435,19 @@ func (n *Netlink) LinkAddBridge(name string) error {
 	}
 	if _, err := n.execute(unix.RTM_NEWLINK, netlink.Acknowledge|netlink.Create|netlink.Excl, data); err != nil {
 		return fmt.Errorf("add bridge %s: %w", name, err)
+	}
+	return nil
+}
+
+func (n *Netlink) LinkSetMAC(index int, mac net.HardwareAddr) error {
+	data, err := encodeAttrs(ifinfomsg(index, 0, 0), func(ae *netlink.AttributeEncoder) {
+		ae.Bytes(unix.IFLA_ADDRESS, mac)
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := n.execute(unix.RTM_NEWLINK, netlink.Acknowledge, data); err != nil {
+		return fmt.Errorf("set link %d address %s: %w", index, mac, err)
 	}
 	return nil
 }

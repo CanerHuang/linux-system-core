@@ -125,12 +125,12 @@ func printInterfacesWide(w io.Writer, ifcs []*api.NetworkInterface) {
 		}
 		rows[i] = []string{ifc.GetName(), ifc.GetDevice(), ifc.GetKind(), ifc.GetDeviceKind(),
 			yesNo(ifc.GetManaged()), yesNo(ifc.GetEnabled()), yesNo(ifc.GetControl()),
-			yesNo(ifc.GetAdminUp()), yesNo(ifc.GetCarrier()), ifc.GetOperStatus(), mtuOf(ifc),
+			yesNo(ifc.GetAdminUp()), yesNo(ifc.GetCarrier()), ifc.GetOperStatus(), mtuOf(ifc), ifc.GetMac(),
 			list(ifc.GetIps()), ifc.GetParent(), vlan, list(ifc.GetPorts()),
 			confOf(ifc.IpForward), confOf(ifc.AcceptRa), confOf(ifc.DisableIpv6)}
 	}
 	table(w, []string{"NAME", "DEVICE", "KIND", "DEVICE KIND", "MANAGED", "ENABLED", "CONTROL",
-		"ADMIN UP", "CARRIER", "OPER", "MTU", "ADDRESSES", "PARENT", "VLAN", "PORTS",
+		"ADMIN UP", "CARRIER", "OPER", "MTU", "MAC", "ADDRESSES", "PARENT", "VLAN", "PORTS",
 		"IP FORWARD", "ACCEPT RA", "DISABLE IPV6"}, rows)
 }
 

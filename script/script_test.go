@@ -815,6 +815,7 @@ func TestUninstall(t *testing.T) {
 	stateDir := filepath.Join(l.root, "var", "lib", "systemcore")
 	write(t, filepath.Join(stateDir, "takeover.toml"), "[unit.'ifup@lo.service']\naction = 'mask'\nat = 2026-11-29T01:00:00Z\n\n"+
 		"[unit.'networking.service']\naction = 'disable'\nat = 2026-11-29T01:00:00Z\n", 0o644)
+	write(t, filepath.Join(stateDir, "nics.toml"), "permanent = ['08:35:71:34:c7:d5']\n", 0o644)
 	l.set("load/ifup@lo.service", "masked\n")
 	l.set("load/networking.service", "loaded\n")
 	out, code := l.run(rel, "uninstall.sh", nil, "--yes")
@@ -826,6 +827,7 @@ func TestUninstall(t *testing.T) {
 	}
 	contains(t, out, "[7/7] Done", "| unmasked ifup@lo.service: systemcore masked it at 2026-11-29T01:00:00Z",
 		"| enabled networking.service: systemcore disabled it at", "| removed "+filepath.Join(stateDir, "takeover.toml"),
+		"      removed "+filepath.Join(stateDir, "nics.toml"), "the NIC record "+filepath.Join(stateDir, "nics.toml"),
 		"Reboot to hand the network back", "stopped and disabled")
 	calls := l.calls()
 	for _, want := range []string{"disable --now systemcore.service", "unmask ifup@lo.service", "enable networking.service"} {
@@ -907,6 +909,8 @@ func TestUninstallKeepTakeover(t *testing.T) {
 		"[unit.'networking.service']\naction = 'disable'\nat = 2026-11-29T01:00:00Z\n\n" +
 		"[resolv_conf]\npath = '/etc/resolv.conf'\ntarget = '../run/systemd/resolve/stub-resolv.conf'\nat = 2026-11-29T01:00:00Z\n"
 	write(t, record, body, 0o644)
+	nics := filepath.Join(l.root, "var", "lib", "systemcore", "nics.toml")
+	write(t, nics, "permanent = ['08:35:71:34:c7:d5']\n", 0o644)
 	out, code := l.run(rel, "uninstall.sh", nil, "--yes", "--keep-takeover", "--no-backup")
 	if code != 0 || exists(filepath.Join(l.state, "releases")) || exists(l.prefix) {
 		t.Errorf("exit %d:\n%s", code, out)
@@ -922,6 +926,9 @@ func TestUninstallKeepTakeover(t *testing.T) {
 		"install systemcore again and run uninstall.sh, or systemcore -release")
 	if got, err := os.ReadFile(record); err != nil || string(got) != body {
 		t.Errorf("record: %v %q", err, got)
+	}
+	if exists(nics) || !strings.Contains(out, "removed "+nics) {
+		t.Errorf("the NIC record is kept with the takeover:\n%s", out)
 	}
 	if strings.Contains(out, "Reboot to hand the network back") {
 		t.Errorf("asks for a reboot to hand back what it kept:\n%s", out)

@@ -67,6 +67,11 @@ type SettingInterface struct {
 	// API once a value is set; writing the NIC default (1500) has the same
 	// effect.
 	MTU int `toml:"mtu,omitempty"`
+	// MAC is a bridge's address, six pairs of hex digits separated by
+	// colons. Every bridge has one in the setting file: one that lacks it is
+	// given a random one when the file is loaded or written, and a bridge
+	// keeps it across restarts. No other kind has one here.
+	MAC string `toml:"mac,omitempty"`
 
 	// IPForward, AcceptRA and DisableIPv6 are the kernel's per-device
 	// net.ipv4.conf.<device>.forwarding, net.ipv6.conf.<device>.accept_ra and

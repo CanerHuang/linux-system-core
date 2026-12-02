@@ -46,6 +46,9 @@ type InterfaceState struct {
 	AdminUp    bool
 	Carrier    bool
 	OperStatus string
+	// MAC is the device's address as the kernel has it, whatever the
+	// setting says.
+	MAC string
 }
 
 // State reads every managed interface, and then every device that is listed
@@ -112,6 +115,7 @@ func live(st *InterfaceState, l platform.Link) {
 	st.AdminUp = l.AdminUp()
 	st.Carrier = l.Carrier()
 	st.OperStatus = l.OperStatus()
+	st.MAC = l.MAC
 }
 
 // listable reports a device that may appear under its own name: it is not

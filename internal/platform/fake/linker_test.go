@@ -3,6 +3,7 @@ package fake
 import (
 	"errors"
 	"io/fs"
+	"net"
 	"net/netip"
 	"testing"
 
@@ -40,7 +41,7 @@ func TestLinkerFollowsKernelMTURules(t *testing.T) {
 	}
 
 	// A bridge follows its smallest port until its own MTU is set.
-	if err := f.LinkAddBridge("br0"); err != nil {
+	if err := f.LinkAddBridge("br0", nil); err != nil {
 		t.Fatal(err)
 	}
 	br, _ := f.LinkByName("br0")
@@ -132,4 +133,59 @@ func TestLinkerFollowsKernelConfRules(t *testing.T) {
 	if err := f.ConfSet(platform.IPv6AcceptRA, "eth1", 2); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("Fail by file failed another device: %v", err)
 	}
+}
+
+// TestLinkerFollowsKernelMACRules pins the fake to what the kernel does with
+// bridge addresses (the netns test TestBridgeMAC in platform).
+func TestLinkerFollowsKernelMACRules(t *testing.T) {
+	f := &Linker{}
+	p1, p2 := f.AddLink("p1"), f.AddLink("p2")
+	if p1.MAC == "" || p1.PermMAC != p1.MAC || p1.MAC == p2.MAC {
+		t.Fatalf("links %+v %+v", p1, p2)
+	}
+	if err := f.LinkAddBridge("br0", nil); err != nil {
+		t.Fatal(err)
+	}
+	br, _ := f.LinkByName("br0")
+	if br.PermMAC != "" {
+		t.Errorf("a bridge with a permanent address: %+v", br)
+	}
+	_ = f.LinkSetMaster(p2.Index, br.Index)
+	_ = f.LinkSetMaster(p1.Index, br.Index)
+	if b, _ := f.LinkByName("br0"); b.MAC != p1.MAC {
+		t.Errorf("a bridge created without an address has %q, want its smallest port's %q", b.MAC, p1.MAC)
+	}
+	if err := f.LinkSetMAC(br.Index, mustMAC(t, "02:00:00:00:00:01")); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.LinkSetMaster(p1.Index, 0)
+	if b, _ := f.LinkByName("br0"); b.MAC != "02:00:00:00:00:01" {
+		t.Errorf("a bridge given an address has %q after a port left", b.MAC)
+	}
+	if err := f.LinkAddBridge("br1", mustMAC(t, "02:00:00:00:00:02")); err != nil {
+		t.Fatal(err)
+	}
+	b1, _ := f.LinkByName("br1")
+	_ = f.LinkSetMaster(p1.Index, b1.Index)
+	if b, _ := f.LinkByName("br1"); b.MAC != "02:00:00:00:00:02" {
+		t.Errorf("a bridge created with an address has %q after a port went in", b.MAC)
+	}
+	if err := f.LinkSetMAC(br.Index, mustMAC(t, "01:00:5e:00:00:01")); !errors.Is(err, unix.EADDRNOTAVAIL) {
+		t.Errorf("a multicast address: %v", err)
+	}
+	if err := f.LinkAddBridge("br2", mustMAC(t, "00:00:00:00:00:00")); !errors.Is(err, unix.EADDRNOTAVAIL) {
+		t.Errorf("an all-zero address: %v", err)
+	}
+	if v := func() string { _ = f.LinkAddVlan("p2.5", p2.Index, 5); l, _ := f.LinkByName("p2.5"); return l.MAC }(); v != p2.MAC {
+		t.Errorf("a vlan has %q, not its parent's %q", v, p2.MAC)
+	}
+}
+
+func mustMAC(t *testing.T, s string) net.HardwareAddr {
+	t.Helper()
+	mac, err := net.ParseMAC(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return mac
 }

@@ -122,6 +122,15 @@ func (p *Params) Validate() error {
 	ps.add(p.validateServices())
 	ps.add(p.validateFirewall())
 	ps.add(p.validateReset())
+	// The params file is the same on every box, and so would a mac in it be.
+	// Each box gives the seed's bridges one of its own when it writes the
+	// setting file.
+	for _, name := range sortedKeys(p.DefaultSetting.Network.Interface) {
+		if p.DefaultSetting.Network.Interface[name].MAC != "" {
+			ps.addf("default_setting.network.interface.%s.mac: the params file cannot give a mac; "+
+				"every box would get the same one. Leave it out: each box gives the bridge a random one of its own", name)
+		}
+	}
 	// The seed has to satisfy the same rules as any other setting, or first
 	// boot would write a file the daemon then refuses to load. It is checked
 	// whatever else is wrong.
@@ -1131,6 +1140,7 @@ func (s *Setting) validateNetwork(p *Params) error {
 
 	var vlans, bridges int
 	vlanIDs := map[string]map[int]string{} // parent → id → vlan
+	var macs []string                      // of the bridges that passed
 	for _, name := range sortedKeys(ifcs) {
 		switch ifcs[name].Kind {
 		case KindVlan:
@@ -1138,7 +1148,16 @@ func (s *Setting) validateNetwork(p *Params) error {
 		case KindBridge:
 			bridges++
 		}
-		ps.add(s.checkInterface(p, name, portOf, vlanIDs))
+		if ps.add(s.checkInterface(p, name, portOf, vlanIDs)) || ifcs[name].MAC == "" {
+			continue
+		}
+		mac := ifcs[name].MAC
+		if i := slices.IndexFunc(macs, func(other string) bool { return sameMAC(ifcs[other].MAC, mac) }); i >= 0 {
+			ps.addf("network.interface.%s.mac %q and network.interface.%s.mac %q are the same address; two bridges cannot share one",
+				macs[i], ifcs[macs[i]].MAC, name, mac)
+			continue
+		}
+		macs = append(macs, name)
 	}
 
 	for _, kind := range []struct {
@@ -1175,9 +1194,15 @@ func (s *Setting) checkInterface(p *Params, name string, portOf map[string]strin
 			return fmt.Errorf("%s: parent, vlan_id and ports belong to a %s or %s, "+
 				"and this entry has no kind", where, KindVlan, KindBridge)
 		}
+		if ifc.MAC != "" {
+			return fmt.Errorf("%s.mac: only a %s has a mac here; a device of its own keeps its own address", where, KindBridge)
+		}
 	case KindVlan:
 		if err := s.validateVlan(p, name, portOf, vlanIDs); err != nil {
 			return err
+		}
+		if ifc.MAC != "" {
+			return fmt.Errorf("%s.mac: only a %s has a mac here; a %s has its parent's address", where, KindBridge, KindVlan)
 		}
 	case KindBridge:
 		if err := s.validateBridge(p, name); err != nil {
@@ -1327,6 +1352,11 @@ func (s *Setting) validateBridge(p *Params, name string) error {
 	}
 	if ifc.Parent != "" || ifc.VlanID != 0 {
 		return fmt.Errorf("%s: parent and vlan_id belong to a %s, not a %s", where, KindVlan, KindBridge)
+	}
+	if ifc.MAC != "" {
+		if err := checkMAC(where+".mac", ifc.MAC); err != nil {
+			return err
+		}
 	}
 	for i, port := range ifc.Ports {
 		pw := fmt.Sprintf("%s.ports[%d]", where, i)

@@ -71,6 +71,9 @@ func (a *API) NetworkSet(ctx context.Context, req *api.NetworkSetRequest) (*api.
 // NetworkInterfaceSet creates a VLAN or bridge, or replaces one whole: its
 // topology, addresses and MTU. Changing a VLAN's parent or id deletes and
 // recreates it, which the converge does by comparing with the setting before.
+// A bridge's mac is the one given, or, left out, the one the bridge has; a new
+// bridge left without one gets a random one from the store. A new mac goes
+// onto the bridge as it is.
 func (a *API) NetworkInterfaceSet(ctx context.Context, req *api.NetworkInterfaceSetRequest) (*api.NetworkState, error) {
 	name, kind := req.GetName(), req.GetKind()
 	limit, ok := a.kindLimit(kind)
@@ -100,6 +103,10 @@ func (a *API) NetworkInterfaceSet(ctx context.Context, req *api.NetworkInterface
 			s.Network.Interface = map[string]config.SettingInterface{}
 		}
 		cur := s.Network.Interface[name]
+		mac := strings.ToLower(req.GetMac())
+		if mac == "" && kind == config.KindBridge && cur.Kind == config.KindBridge {
+			mac = cur.MAC
+		}
 		s.Network.Interface[name] = config.SettingInterface{
 			// Replacing an interface keeps it enabled or disabled, and its
 			// kernel parameters: those are NetworkInterfaceEnable's, Disable's
@@ -114,6 +121,7 @@ func (a *API) NetworkInterfaceSet(ctx context.Context, req *api.NetworkInterface
 			Ports:       slices.Clone(req.GetPorts()),
 			IPs:         slices.Clone(req.GetIps()),
 			MTU:         int(req.GetMtu()),
+			MAC:         mac,
 		}
 		a.pruneRoutes("NetworkInterfaceSet", s, name)
 		return nil
@@ -394,7 +402,7 @@ func sameNetwork(a, b []netctl.InterfaceState) bool {
 			x.Managed == y.Managed && x.Kind == y.Kind && x.DeviceKind == y.DeviceKind &&
 			x.Parent == y.Parent && x.VlanID == y.VlanID && slices.Equal(x.Ports, y.Ports) && x.Enabled == y.Enabled &&
 			slices.Equal(x.IPs, y.IPs) && sameInt(x.IPForward, y.IPForward) && sameInt(x.AcceptRA, y.AcceptRA) &&
-			sameInt(x.DisableIPv6, y.DisableIPv6)
+			sameInt(x.DisableIPv6, y.DisableIPv6) && x.MAC == y.MAC
 	})
 }
 
