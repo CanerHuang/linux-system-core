@@ -18,12 +18,12 @@ import (
 // line, each way there is to nest.
 func TestTOMLDepthLimit(t *testing.T) {
 	for shape, doc := range fake.DeepTOML("", platform.MaxTOMLDepth) {
-		if err := platform.CheckTOMLDepth([]byte(doc)); err != nil {
+		if err := platform.CheckTOML([]byte(doc)); err != nil {
 			t.Errorf("%s at the limit: %v", shape, err)
 		}
 	}
 	for shape, doc := range fake.DeepTOML("", platform.MaxTOMLDepth+1) {
-		err := platform.CheckTOMLDepth([]byte("# one\nb = 2\n" + doc))
+		err := platform.CheckTOML([]byte("# one\nb = 2\n" + doc))
 		want := "line 3: a key has more than 32 levels"
 		if shape == "array" || shape == "inline table" {
 			want = "line 3: arrays and inline tables are nested more than 32 deep"
@@ -49,7 +49,7 @@ func TestTOMLDepthEachOnItsOwn(t *testing.T) {
 		"nothing":               "",
 		"crlf":                  "a = [\r\n1,\r\n]\r\n[b.c]\r\n",
 	} {
-		if err := platform.CheckTOMLDepth([]byte(doc)); err != nil {
+		if err := platform.CheckTOML([]byte(doc)); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
@@ -63,7 +63,7 @@ func TestTOMLDepthEachOnItsOwn(t *testing.T) {
 		"indented table":                " \t[ " + key + ".b ]\n",
 		"array over lines":              "x = [\n" + strings.Repeat("[\n", platform.MaxTOMLDepth) + "\n",
 	} {
-		if err := platform.CheckTOMLDepth([]byte(doc)); err == nil {
+		if err := platform.CheckTOML([]byte(doc)); err == nil {
 			t.Errorf("%s was let through", name)
 		}
 	}
@@ -78,7 +78,7 @@ func TestTOMLDepthCountsThePrefix(t *testing.T) {
 	dotted := key("b", platform.MaxTOMLDepth) + " = "
 	deep := strings.Repeat("[", platform.MaxTOMLDepth/2) + strings.Repeat("{a=", platform.MaxTOMLDepth/2) + "1" +
 		strings.Repeat("}", platform.MaxTOMLDepth/2) + strings.Repeat("]", platform.MaxTOMLDepth/2)
-	if err := platform.CheckTOMLDepth([]byte(header + dotted + deep + "\n")); err != nil {
+	if err := platform.CheckTOML([]byte(header + dotted + deep + "\n")); err != nil {
 		t.Errorf("each at the limit: %v", err)
 	}
 	for _, doc := range []string{
@@ -87,7 +87,7 @@ func TestTOMLDepthCountsThePrefix(t *testing.T) {
 		header + "x = [" + deep + "]\n",
 		header + "x = [{" + dotted + "1, b." + dotted + "1}]\n",
 	} {
-		if err := platform.CheckTOMLDepth([]byte(doc)); err == nil || strings.Contains(err.Error(), "a.a") || len(err.Error()) > 80 {
+		if err := platform.CheckTOML([]byte(doc)); err == nil || strings.Contains(err.Error(), "a.a") || len(err.Error()) > 80 {
 			t.Errorf("%.80q: %v", doc, err)
 		}
 	}
@@ -115,23 +115,23 @@ func TestTOMLDepthSkipsStringsAndComments(t *testing.T) {
 		"x = 1 # " + deep + "\n[a] # " + deep,
 		`x = "` + deep + "\ny = 1\n",
 	} {
-		if err := platform.CheckTOMLDepth([]byte(doc)); err != nil {
+		if err := platform.CheckTOML([]byte(doc)); err != nil {
 			t.Errorf("%.60q: %v", doc, err)
 		}
 	}
 	// What follows a string still counts.
 	for _, before := range []string{`""`, `''`, `""""""`, `''''''`, `"\\"`, `"""a"""""`, `'''a''''`, "\"\"\"\\\"\"\"\""} {
 		doc := "x = [" + before + ", " + strings.Repeat("[", platform.MaxTOMLDepth)
-		if err := platform.CheckTOMLDepth([]byte(doc)); err == nil {
+		if err := platform.CheckTOML([]byte(doc)); err == nil {
 			t.Errorf("%q: what follows the string was not counted", before)
 		}
 	}
 }
 
-// TestTOMLMillionsDeep: three million levels, closed and not, are refused
-// without memory to speak of.
-func TestTOMLMillionsDeep(t *testing.T) {
-	const n = 3_000_000
+// TestTOMLVeryDeep: two hundred thousand levels, closed and not, are refused
+// without memory to speak of; three million are past the size limit.
+func TestTOMLVeryDeep(t *testing.T) {
+	const n = 200_000
 	docs := fake.DeepTOML("", n)
 	docs["array, not closed"] = "x = " + strings.Repeat("[", n)
 	docs["inline table, not closed"] = "x = " + strings.Repeat("{a=", n)
@@ -141,7 +141,7 @@ func TestTOMLMillionsDeep(t *testing.T) {
 		raw := []byte(doc)
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
-		err := platform.CheckTOMLDepth(raw)
+		err := platform.CheckTOML(raw)
 		runtime.ReadMemStats(&after)
 		if err == nil || !strings.HasPrefix(err.Error(), "line 1: ") {
 			t.Errorf("%s: %v", shape, err)
@@ -150,12 +150,18 @@ func TestTOMLMillionsDeep(t *testing.T) {
 			t.Errorf("%s: took %d bytes", shape, used)
 		}
 	}
+	for shape, doc := range fake.DeepTOML("", 3_000_000) {
+		err := platform.CheckTOML([]byte(doc))
+		if want := fmt.Sprintf("%d bytes, more than the 1048576 allowed", len(doc)); fmt.Sprint(err) != want {
+			t.Errorf("%s, three million: %v", shape, err)
+		}
+	}
 }
 
-// TestTakeoverRecordTooDeep: a record nested millions deep is an error as any
+// TestTakeoverRecordTooDeep: a record nested very deep is an error as any
 // other that does not parse, and nothing writes over it.
 func TestTakeoverRecordTooDeep(t *testing.T) {
-	for shape, doc := range fake.DeepTOML("", 3_000_000) {
+	for shape, doc := range fake.DeepTOML("", 200_000) {
 		l := platform.NewTakeoverLog(t.TempDir())
 		if err := os.WriteFile(l.Path(), []byte(doc), 0o644); err != nil {
 			t.Fatal(err)
@@ -199,7 +205,7 @@ func FuzzTOMLDepth(f *testing.F) {
 		}
 		levels, depth, perr := measureTOML([]byte(doc))
 		deep := levels > platform.MaxTOMLDepth || depth > platform.MaxTOMLDepth
-		err := platform.CheckTOMLDepth([]byte(doc))
+		err := platform.CheckTOML([]byte(doc))
 		switch {
 		case deep && err == nil:
 			t.Errorf("a key of %d levels, values %d deep, let through: %q", levels, depth, doc)

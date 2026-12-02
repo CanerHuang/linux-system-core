@@ -91,7 +91,7 @@ func TestOneLoadProblemIsTheFatalLineAlone(t *testing.T) {
 	}
 }
 
-// TestTooDeepFilesAreLoadProblems: a file nested millions deep is a load
+// TestTooDeepFilesAreLoadProblems: a file nested very deep is a load
 // problem as any other, at startup and for -check: one line on it, exit 1.
 func TestTooDeepFilesAreLoadProblems(t *testing.T) {
 	params := checkParams(t, nil)
@@ -116,14 +116,14 @@ func TestTooDeepFilesAreLoadProblems(t *testing.T) {
 		}
 	}
 	none := filepath.Join(dir, "none.toml")
-	for shape, doc := range fake.DeepTOML("service.snmp.vars", 3_000_000) {
+	for shape, doc := range fake.DeepTOML("service.snmp.vars", 200_000) {
 		setting := write("setting.toml", doc)
 		try(shape+" setting -check", "-check -config "+params+" -setting "+setting)
 		try(shape+" setting", "-config "+params+" -setting "+setting)
-		top := write("setting-top.toml", fake.DeepTOML("", 3_000_000)[shape])
+		top := write("setting-top.toml", fake.DeepTOML("", 200_000)[shape])
 		try(shape+" setting at the top -check", "-check -config "+params+" -setting "+top)
 	}
-	for shape, doc := range fake.DeepTOML("default_setting.service.snmp.vars", 3_000_000) {
+	for shape, doc := range fake.DeepTOML("default_setting.service.snmp.vars", 200_000) {
 		deep := write("params.toml", string(raw)+"\n"+doc)
 		try(shape+" params -check", "-check -config "+deep+" -setting "+none)
 		try(shape+" params", "-config "+deep+" -setting "+none)

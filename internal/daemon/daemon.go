@@ -41,22 +41,22 @@ func Run(ctx context.Context, store *config.Store) error {
 	p := store.Params()
 	names, backfillErr := store.Backfilled()
 	if len(names) > 0 {
-		ev := log.Warn().Strs("services", names)
-		if backfillErr != nil {
-			ev = ev.Err(backfillErr)
-		}
-		ev.Msg("daemon: setting lacked these control = true services; filled them in from [default_setting]")
+		log.Warn().Strs("services", names).
+			Msg("daemon: setting lacked these control = true services; filled them in from [default_setting]")
 	}
 	if bridges, seeded := store.FilledMACs(); len(bridges) > 0 {
 		ev := log.Warn()
 		if seeded {
 			ev = log.Info()
 		}
-		if backfillErr != nil {
-			ev = log.Error().Err(backfillErr)
-		}
 		ev.Strs("bridges", bridges).Bool("from_default_setting", seeded).
-			Msg("daemon: these bridges had no mac in the setting; each got a random one, written to the setting file")
+			Msg("daemon: these bridges had no mac in the setting; each got a random one")
+	}
+	// What was filled in is used all the same; the next start fills it in
+	// again, with other macs for the bridges.
+	if backfillErr != nil {
+		log.Error().Err(backfillErr).Str("file", store.SettingPath()).
+			Msg("daemon: what was filled in could not be written to the setting file; it is used, not kept")
 	}
 
 	ready := newReadiness(platform.NewNotifier(), processStart)

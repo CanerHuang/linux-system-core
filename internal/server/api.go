@@ -164,7 +164,7 @@ func (a *API) change(ctx context.Context, rpc string, apply func(context.Context
 // payload, an unknown name or a busy store is routine, a failed apply is not.
 func logFailure(rpc string, err error) {
 	switch status.Code(toStatus(err)) {
-	case codes.InvalidArgument, codes.NotFound, codes.PermissionDenied, codes.Aborted:
+	case codes.InvalidArgument, codes.NotFound, codes.PermissionDenied, codes.Aborted, codes.Canceled:
 		log.Warn().Err(err).Str("rpc", rpc).Msg("server: request refused")
 	default:
 		log.Error().Err(err).Str("rpc", rpc).Msg("server: change failed")
@@ -191,6 +191,8 @@ func toStatus(err error) error {
 		code = codes.FailedPrecondition
 	case errors.Is(err, context.DeadlineExceeded):
 		code = codes.DeadlineExceeded
+	case errors.Is(err, context.Canceled):
+		code = codes.Canceled
 	case errors.Is(err, platform.ErrLinkNotFound), errors.Is(err, netctl.ErrNotPresent),
 		errors.Is(err, netctl.ErrNotListed), errors.Is(err, netctl.ErrNameTaken), errors.Is(err, netctl.ErrMTU),
 		errors.Is(err, netctl.ErrRefused):

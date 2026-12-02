@@ -22,7 +22,7 @@ func checkTooDeep(t *testing.T, what string, err error) {
 	}
 }
 
-// TestTooDeepIsRefused: three million levels, in a service's vars and at the
+// TestTooDeepIsRefused: two hundred thousand levels, in a service's vars and at the
 // top, are an ordinary error of every way a file or payload comes in.
 func TestTooDeepIsRefused(t *testing.T) {
 	store, paramsPath, settingPath := newStore(t)
@@ -34,7 +34,7 @@ func TestTooDeepIsRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const n = 3_000_000
+	const n = 200_000
 	for _, vars := range []bool{false, true} {
 		table := ""
 		if vars {

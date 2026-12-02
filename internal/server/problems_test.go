@@ -52,14 +52,14 @@ func TestServiceConfigSetListsEveryVar(t *testing.T) {
 	}
 }
 
-// TestTooDeepIsInvalidArgument: a payload nested millions deep is a mistake
+// TestTooDeepIsInvalidArgument: a payload nested very deep is a mistake
 // of the caller's, said briefly; nothing is applied.
 func TestTooDeepIsInvalidArgument(t *testing.T) {
 	h := newHarness(t, nil)
 	ctx := context.Background()
 	before := h.store.Setting()
 	for _, table := range []string{"", "service.snmp.vars"} {
-		for shape, doc := range fake.DeepTOML(table, 3_000_000) {
+		for shape, doc := range fake.DeepTOML(table, 200_000) {
 			blob := &api.ConfigBlob{Content: []byte(doc)}
 			for name, err := range map[string]error{
 				"import":   second(h.api.ConfigImport(ctx, blob)),

@@ -30,6 +30,8 @@ apt install systemd iptables tzdata openssh-server snmpd systemd-timesyncd
 - **`systemd-timesyncd`**：Ubuntu 預裝；Debian 12 標準安裝有，精簡安裝（例如實驗室的 Proxmox VM）可能沒有，要自己裝。它跟 `chrony`、`ntpsec`、`ntp` 在套件層互斥（都提供 `time-daemon`），裝它會移除已裝的另一套。unit 有 `ConditionVirtualization=!container`，在 LXC / Docker 容器裡不會跑，時間由宿主機負責。
 - **`iptables` 要 nf_tables 後端**：Debian 12 與 Ubuntu 22.04 / 24.04 的 `iptables` 套件預設就是（`iptables -V` 顯示 `nf_tables`）。核心模組由 iptables 自己載入，不用另外處理。
 - **VLAN 與 bridge**：由 netlink 建立，不需要 `vlan`、`bridge-utils` 套件；`8021q` 與 `bridge` 核心模組由核心在建立第一個裝置時自動載入。bridge 用核心預設值，沒有開 STP：把接到同一台交換器的兩個 port 橋在一起會形成迴圈。
+  - 刪除比建立慢很多，這是核心的行為：每移除一個網路裝置，核心要等一輪 RCU，每個 vlan 或 bridge 約 25–35 毫秒（核心 5.15 約 25、6.1 約 35），和裝置是不是 up、有沒有位址無關；建立 300 個只要十幾毫秒。
+  - 一次拿掉很多個的變更（匯入、重置、刪除）要等這麼久：16 個約 0.5 秒，100 個約 3 秒，1000 個約 35 秒。這段時間別的變更回 Aborted。
 - **bridge 的 MAC**：每個 bridge 的 MAC 都在 setting 的 `mac`，沒指定時是 systemCore 產生的隨機值（本地管理、單播），每台不同，重開機不變。建立 bridge 時就帶上，所以 udev 的 `MACAddressPolicy=persistent`（依 machine-id 與名稱產生，同一個映像檔裝出來的機器會一樣）不會改它；主機上原本就有、被接管的 bridge 也換成這一組。寫法與規則見 `conf/systemcore.toml` 的 `[default_setting]` 說明；`systemcorectl network -o wide` 的 MAC 欄是核心上的實際值。
   - 改 MAC（`NetworkInterfaceSet` 帶 `mac`）直接設在裝置上，不刪掉重建，port 與位址不動。MAC 一改，核心會清掉這個介面的鄰居紀錄、重新問 ARP，同網段的機器收到就更新（實測 0.1–2 秒，ping、TCP、SSH、gRPC 兩個方向都沒有中斷）；systemCore 不另外送 gratuitous ARP。
   - 改 MAC 之後，bridge 的 IPv6 link-local 位址維持原本那一個，不跟著變。
@@ -88,6 +90,13 @@ systemcorectl --json route           # 原始的 API 回應
 - **health**：兩個 listener 都有標準的 gRPC health 服務，狀態一致。整體（服務名 `""`）在 API 起來後就是 SERVING，表示可以連上來修；`systemcore.converge` 是機器是否在設定上：開機收斂每一步都成功為 SERVING，任何一步失敗為 NOT_SERVING，之後整份重新收斂（ConfigImport、ConfigResetToDefault）成功改回 SERVING（還有防火牆規則沒裝上時是 NOT_SERVING，見「防火牆套用失敗時」），單一項目的 Set 不改它，變更失敗而退回舊設定也失敗時設成 NOT_SERVING。監控要看機器有沒有照設定跑就查 `systemcore.converge`；負載平衡或存活檢查用整體的，收斂失敗不會把唯一能修它的 API 擋掉。daemon 開始關閉時兩個都變 NOT_SERVING。
 - **reflection**：`[server.grpc].reflection = true` 開啟 server reflection，grpcurl 不帶 proto 就能列出與呼叫整個 API。出廠關閉；它揭露整個 API 介面，TCP 是 plaintext 時不要開。
 - **憑證輪替不用重啟**：每次 TLS 握手前檢查 cert、key、client_ca 有沒有換（stat，跟著符號連結走，ACME 換連結也算），有就重讀。cert 與 key 換到一半讀不進來時沿用舊的並記一行 ERROR，兩個都換好後的第一個握手就用新的；mtls 換了 client_ca，舊 CA 簽的用戶端憑證從下一個握手起被拒。
+- **設定內容的大小上限**：兩份設定檔、ConfigValidate 與 ConfigImport 的內容，大小不超過 1 MiB（1,048,576 bytes），表格標題、key 與陣列元素合計不超過 20,000 個（怎麼數見 `conf/systemcore.toml` 開頭），巢狀不超過 32 層。超過的在解析之前、也在排隊之前就拒絕，回 InvalidArgument。大小的訊息帶實際的大小，例如 `1300000 bytes, more than the 1048576 allowed`；另外兩個帶行號，例如 `line 812: more than 20000 keys, tables and array values`。gRPC 訊息本身的上限仍是 4 MiB，1–4 MiB 的內容收得到，但會被這個上限拒絕。
+  - 經 gRPC 的單項變更（例如一直加路由、位址或很長的 search 網域）讓 setting 寫出來會超過上限的，同樣回 InvalidArgument，而且不套用；所以 daemon 寫出去的 setting 檔一定讀得回來，匯出的內容也一定匯得回去。
+  - ConfigValidate 與 ConfigImport 的內容一次只解析一份，後到的排隊；排隊時用戶端取消或逾時就不做。解析之後的套用照舊：別的變更進行中回 Aborted。
+  - 有 setting 檔、啟動時補寫（服務或 bridge 的 mac）之後才超過上限時，daemon 照常啟動、用補完的設定，但寫不回 setting 檔。這時記憶體裡的設定已經超過上限，之後每一個單項變更都會因為寫出來還是超過而被拒，連改主機名稱、刪掉一個 bridge 也一樣。
+    - 看得出來的地方：啟動時那一行 ERR（`what was filled in could not be written to the setting file`）、`-check` 的 note（`the start uses what it fills in, but cannot write it to the setting file`）、變更被拒的訊息（`the setting would be too large to write`）。
+    - 解法：用 ConfigImport 匯入一份較小的設定，或停掉 daemon 手改 setting 檔。
+  - 解析的時間：認得的內容在上限以內都不到 0.5 秒。不認得的 key 或表格很多時，時間和「不認得的數量 × 內容大小」成正比；上限以內最壞的寫法（20,000 個不認得的 key、內容接近 1 MiB）在開發機約 9 秒。一次只解析一份，但一份用的 CPU 不只一個核心：2 vCPU 的實驗機上，這樣一份要 9 秒、用掉 11.6 秒的 CPU，排隊解析的期間 daemon 的 CPU 是 120–141%。
 - **首筆監控**：啟動後約 0.2 秒就有第一筆資源快照，MonitorResource 不必等一整個 `cpu_sample_interval`。
 - **網路介面的流量**：MonitorResource／MonitorResourceStream 的 `interfaces`，一筆是 NetworkGet 列出的一張介面，名稱與順序相同。
   - 累計數字是核心的（和 `/proc/net/dev`、`ip -s link` 相同），從開機或裝置建立以來；vlan、bridge 被刪掉重建就從 0 開始。裝置不在時那一列照樣有，數字都是 0。
@@ -201,6 +210,7 @@ systemCore 的 unit 是 `Type=notify`，daemon 在**服務以外的步驟都做�
 - **同一個目的地的多條路由要寫 metric**：setting 的 `[[route]]` 多了 `metric`。同一個 destination 有兩條以上而沒寫 metric（或 metric 相同）的舊 setting 會載入失敗，要先替每一條補上不同的 metric（數字小的優先）；只有一條的不用改。這種設定在舊版裡第二條本來就裝不進核心。
 - **`all`、`default` 不能當介面名稱**：setting 或唯讀檔用了這兩個名稱（例如 bridge 叫 `all`）的，新版會載入失敗，核心本來也建不出這種裝置。升級前先改名；`update.sh` 會先用新版的 `-check` 檢查，有這種設定時在換版之前就停下。
 - **`firewall on` 不等於有保護**：開機時有規則裝不上，新版會略過那幾條，其餘照裝。升級後用 `systemcorectl firewall` 或 `systemcorectl status` 看實際狀態與沒裝上的規則。
+- **設定內容不可超過 1 MiB，也不可超過 20,000 個表格標題、key 與陣列元素**：超過的設定檔新版不收。`update.sh` 先跑的新版 `-check` 會擋下來，不會換版；照「設定內容的大小上限」拆小或刪掉用不到的部分再升級。正常的設定是幾百個、幾十 KB，1000 個 vlan 約 6000 個、約 100 KB。
 - **設定檔的巢狀上限是 32 層**：一個 key（含表格標題）超過 32 段，或陣列與 inline table 疊超過 32 層，載入設定、`-check`、gRPC 都回錯，訊息帶行號；正常的設定不到 10 層，不受影響。
 - **語法與型別錯誤的用字隨 TOML 函式庫升級而變**：`line N, column M:` 的格式與一次列出所有錯誤都不變；型別錯誤多了鍵名。有比對訊息字串的程式要注意。
 - **接受 TOML 1.1 的寫法**：inline table 可以換行、結尾可以有逗號，字串可以寫 `\xHH`。用了這些寫法的設定檔舊版讀不了，退回舊版前要先改回來，或讓 daemon 經 API 改一次設定，把檔案重新寫過（沒有 bridge 的匯入會照原樣寫進 setting 檔，不會重新寫）。

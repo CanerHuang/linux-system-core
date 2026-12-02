@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -175,6 +176,30 @@ mac = "02:00:00:00:00:01"
 	lines, code = check(t, withMAC, setting)
 	if got := strings.Join(lines, "\n"); code != 1 || !strings.Contains(got, "default_setting.network.interface.br9.mac: the params file cannot give a mac") {
 		t.Errorf("a mac in [default_setting]: exit %d:\n%s", code, got)
+	}
+}
+
+// TestCheckSeedTooLarge: with no setting file, a [default_setting] whose
+// setting would be too large to write is a problem, as the start would stop
+// on it.
+func TestCheckSeedTooLarge(t *testing.T) {
+	params := checkParams(t, func(s string) string {
+		s = strings.Replace(s, "[network.bridge]\nmax     = 4", "[network.bridge]\nmax     = 5000", 1)
+		var b strings.Builder
+		for i := range 5000 {
+			fmt.Fprintf(&b, "\n[default_setting.network.interface.b%d]\nkind = \"bridge\"\nips = []\n", i)
+		}
+		return s + b.String()
+	})
+	t.Chdir("../..")
+	setting := filepath.Join(t.TempDir(), "setting.toml")
+	lines, code := check(t, params, setting)
+	got := strings.Join(lines, "\n")
+	if code != 1 || !strings.Contains(got, "seed setting from [default_setting]: the setting would be too large to write: line") {
+		t.Errorf("exit %d:\n%s", code, got)
+	}
+	if _, err := os.Stat(setting); !os.IsNotExist(err) {
+		t.Errorf("-check wrote the setting: %v", err)
 	}
 }
 

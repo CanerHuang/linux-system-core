@@ -1140,7 +1140,7 @@ func (s *Setting) validateNetwork(p *Params) error {
 
 	var vlans, bridges int
 	vlanIDs := map[string]map[int]string{} // parent → id → vlan
-	var macs []string                      // of the bridges that passed
+	macs := map[string]string{}            // of the bridges that passed: mac → name
 	for _, name := range sortedKeys(ifcs) {
 		switch ifcs[name].Kind {
 		case KindVlan:
@@ -1152,12 +1152,12 @@ func (s *Setting) validateNetwork(p *Params) error {
 			continue
 		}
 		mac := ifcs[name].MAC
-		if i := slices.IndexFunc(macs, func(other string) bool { return sameMAC(ifcs[other].MAC, mac) }); i >= 0 {
+		if other, dup := macs[macKey(mac)]; dup {
 			ps.addf("network.interface.%s.mac %q and network.interface.%s.mac %q are the same address; two bridges cannot share one",
-				macs[i], ifcs[macs[i]].MAC, name, mac)
+				other, ifcs[other].MAC, name, mac)
 			continue
 		}
-		macs = append(macs, name)
+		macs[macKey(mac)] = name
 	}
 
 	for _, kind := range []struct {

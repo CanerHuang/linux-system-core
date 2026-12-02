@@ -20,6 +20,16 @@
 #
 # `control` 這個旗標貫穿全檔，語意一致：**允許不允許透過 gRPC 改動**。
 # control = false 不代表功能關閉 —— 開機時照樣套用設定，只是不接受遠端變更。
+#
+# 兩份檔案（以及 gRPC 匯入、驗證的內容）的大小上限，在解析之前就檢查：
+#   1 MiB        內容不超過 1048576 bytes。出廠的這份約 50 KB。
+#   巢狀 32 層   一個 key（含表格標題）不超過 32 段，陣列與 inline table 不疊超過 32 層。
+#   20000 個     表格標題、key 與陣列元素合計不超過 20000 個。一個 [a.b] 或 [[a]] 算一個，
+#                一個 key 算一個（a.b.c = 1 也是一個，inline table 裡的也算），陣列的每個
+#                元素算一個；字串與註解裡的不算。出廠的這份約 170 個，1000 個 vlan 的
+#                setting 約 6000 個。
+# 超過就拒絕載入。大小的訊息是 1300000 bytes, more than the 1048576 allowed；另外兩個帶
+# 行號，例如 line 812: more than 20000 keys, tables and array values。
 
 
 [server.grpc]
@@ -252,6 +262,9 @@ hide  = []
 #            能經 gRPC 改。不寫 = true。匯入與重置不受 control 限制，跟網卡的 control
 #            一樣；要完全不開放用 max = 0。
 # 整張表不寫 = max 0，不開放。
+#
+# max 設得很大時注意：核心刪除每個 vlan / bridge 約 25–35 毫秒，一次拿掉很多個的變更
+# （匯入、重置）要等這麼久，例如 1000 個約 35 秒；這段時間別的變更回 Aborted。
 #
 # vlan / bridge 由 netlink 建立，不需要 vlan、bridge-utils 套件。bridge 用核心的預設
 # 值：沒有開 STP，把接到同一台交換器的兩個 port 橋在一起會形成迴圈。bridge 的 MAC 是

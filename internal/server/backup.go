@@ -17,8 +17,10 @@ func (a *API) ConfigExport(context.Context, *emptypb.Empty) (*api.ConfigBlob, er
 	return &api.ConfigBlob{Content: raw}, nil
 }
 
-func (a *API) ConfigValidate(_ context.Context, req *api.ConfigBlob) (*emptypb.Empty, error) {
-	if err := a.d.Store.Validate(req.GetContent()); err != nil {
+// ConfigValidate waits for its turn when another payload is being parsed (see
+// ConfigImport); a caller that goes away meanwhile gets nothing parsed.
+func (a *API) ConfigValidate(ctx context.Context, req *api.ConfigBlob) (*emptypb.Empty, error) {
+	if err := a.d.Store.ValidateContext(ctx, req.GetContent()); err != nil {
 		return nil, toStatus(err)
 	}
 	return &emptypb.Empty{}, nil
@@ -31,9 +33,15 @@ func (a *API) ConfigValidate(_ context.Context, req *api.ConfigBlob) (*emptypb.E
 // The interface control flags do not apply here. An import is a restore of
 // the whole box, and it is what an operator reaches for after locking
 // themselves out some other way.
+//
+// Payloads of ConfigImport and ConfigValidate are parsed one at a time, the
+// others waiting their turn; a caller that goes away while its payload waits
+// gets nothing done. Once parsed, the import goes on whatever the caller does.
 func (a *API) ConfigImport(ctx context.Context, req *api.ConfigBlob) (*emptypb.Empty, error) {
 	err := a.change(context.WithoutCancel(ctx), "ConfigImport", a.d.Engine.Full,
-		func(applyFn func(*config.Setting) error) error { return a.d.Store.Import(req.GetContent(), applyFn) })
+		func(applyFn func(*config.Setting) error) error {
+			return a.d.Store.ImportContext(ctx, req.GetContent(), applyFn)
+		})
 	a.afterFullConverge(err)
 	if err != nil {
 		return nil, err

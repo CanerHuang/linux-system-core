@@ -49,7 +49,7 @@ func (r *NICRecord) Load() (addrs []string, exists bool, err error) {
 	if err != nil {
 		return nil, false, err
 	}
-	if err := CheckTOMLDepth(raw); err != nil {
+	if err := CheckTOML(raw); err != nil {
 		return nil, false, fmt.Errorf("%s: %w", r.path, err)
 	}
 	var f nicFile

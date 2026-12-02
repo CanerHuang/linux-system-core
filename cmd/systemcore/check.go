@@ -99,6 +99,9 @@ func runCheck(ctx context.Context, configPath, settingPath string, conn *sshConn
 	if len(in.MACs) > 0 {
 		notes = append(notes, fmt.Sprintf("the start gives these bridges a random mac and writes it to the setting file: %s", strings.Join(in.MACs, " ")))
 	}
+	if in.BackfillErr != nil {
+		notes = append(notes, fmt.Sprintf("the start uses what it fills in, but cannot write it to the setting file: %v", in.BackfillErr))
+	}
 	for _, name := range p.TakeoverNames() {
 		t := p.Network.Takeover[name]
 		fmt.Fprintf(out, "takeover %s %s\n", t.Unit, t.Action)

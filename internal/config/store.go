@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -52,6 +53,11 @@ type Store struct {
 	setting     atomic.Pointer[Setting]
 	settingPath string
 
+	// parsing is held while a payload of Validate or Import is decoded and
+	// checked, so that only one is at a time: a large one keeps the CPU busy
+	// for seconds, and each more at once would keep one more busy.
+	parsing chan struct{}
+
 	// backfilled names the services New added to the setting file,
 	// filledMACs the bridges it gave a mac, seeded whether it wrote the file
 	// from [default_setting], and backfillErr why writing them back failed.
@@ -69,7 +75,7 @@ func New(paramsPath, settingPath string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{params: params, settingPath: settingPath}
+	s := &Store{params: params, settingPath: settingPath, parsing: make(chan struct{}, 1)}
 
 	setting, err := s.loadOrSeedSetting()
 	if err != nil {
@@ -180,6 +186,10 @@ type Inspection struct {
 	// the setting file: the ones without, or with SettingMissing every
 	// bridge of the seed.
 	MACs []string
+	// BackfillErr is why what New would fill in could not be written to the
+	// setting file — it would be too large — which New logs and starts all
+	// the same.
+	BackfillErr error
 }
 
 // Inspect loads and validates both files as New does, and writes nothing:
@@ -199,6 +209,12 @@ func Inspect(paramsPath, settingPath string) (*Inspection, error) {
 	if r.missing {
 		r.setting = p.DefaultSetting.Clone()
 		r.macs = r.setting.fillMACs()
+		// New could not write this seed and would not start.
+		if _, err := encodeChecked(r.setting); err != nil {
+			return in, fmt.Errorf("seed setting from [default_setting]: %w", err)
+		}
+	} else if len(r.services) > 0 || len(r.macs) > 0 {
+		_, in.BackfillErr = encodeChecked(r.setting)
 	}
 	in.Setting, in.SettingMissing, in.Backfill, in.MACs = r.setting, r.missing, r.services, r.macs
 	return in, nil
@@ -276,7 +292,7 @@ func (s *Store) seedFromDefault() (*Setting, error) {
 // rest decoded, while a syntax error or a value of the wrong type stops the
 // decode where it is.
 func decodeStrict(raw []byte, out any) (complete bool, err error) {
-	if err := platform.CheckTOMLDepth(raw); err != nil {
+	if err := platform.CheckTOML(raw); err != nil {
 		return false, err
 	}
 	dec := toml.NewDecoder(bytes.NewReader(raw))
@@ -329,12 +345,18 @@ func (s *Store) Update(mutate func(*Setting) error, apply func(*Setting) error) 
 	if err := next.Validate(s.params); err != nil {
 		return invalid(within("validate", err))
 	}
+	// What would be written is checked before anything is applied, so the
+	// file a change leaves can always be read back.
+	data, err := encodeChecked(next)
+	if err != nil {
+		return err
+	}
 	if apply != nil {
 		if err := apply(next); err != nil {
 			return fmt.Errorf("apply: %w", err)
 		}
 	}
-	if err := s.persist(next); err != nil {
+	if err := platform.AtomicWrite(s.settingPath, data, settingFileMode); err != nil {
 		return fmt.Errorf("persist: %w", err)
 	}
 	s.setting.Store(next)
@@ -404,8 +426,12 @@ func (s *Store) Export() ([]byte, error) {
 // Validate parses and validates a payload without writing or applying
 // anything, so a caller can dry-run an import. It checks what Import does
 // and gives no bridge a mac.
-func (s *Store) Validate(raw []byte) error {
-	_, err := s.parse(raw)
+func (s *Store) Validate(raw []byte) error { return s.ValidateContext(context.Background(), raw) }
+
+// ValidateContext is Validate for a caller that may go away while its payload
+// waits for its turn to be parsed (see parse); then it returns ctx's error.
+func (s *Store) ValidateContext(ctx context.Context, raw []byte) error {
+	_, err := s.parse(ctx, raw)
 	return err
 }
 
@@ -423,7 +449,15 @@ func (s *Store) Validate(raw []byte) error {
 // held up by it, while a payload that does not parse is refused as invalid
 // whatever else is going on.
 func (s *Store) Import(raw []byte, apply func(*Setting) error) error {
-	setting, err := s.parse(raw)
+	return s.ImportContext(context.Background(), raw, apply)
+}
+
+// ImportContext is Import for a caller that may go away while its payload
+// waits for its turn to be parsed (see parse); then it returns ctx's error
+// and nothing is done. Once the payload is parsed ctx is not looked at again:
+// apply gets to finish.
+func (s *Store) ImportContext(ctx context.Context, raw []byte, apply func(*Setting) error) error {
+	setting, err := s.parse(ctx, raw)
 	if err != nil {
 		return err
 	}
@@ -438,17 +472,19 @@ func (s *Store) Import(raw []byte, apply func(*Setting) error) error {
 	setting.takeMACs(s.setting.Load())
 	setting.fillMACs()
 
+	data := raw
+	if len(setting.bridges()) > 0 {
+		// Checked before anything is applied, as for Update.
+		if data, err = encodeChecked(setting); err != nil {
+			return err
+		}
+	}
 	if apply != nil {
 		if err := apply(setting); err != nil {
 			return fmt.Errorf("apply: %w", err)
 		}
 	}
-	if len(setting.bridges()) > 0 {
-		err = s.persist(setting)
-	} else {
-		err = platform.AtomicWrite(s.settingPath, raw, settingFileMode)
-	}
-	if err != nil {
+	if err := platform.AtomicWrite(s.settingPath, data, settingFileMode); err != nil {
 		return fmt.Errorf("persist: %w", err)
 	}
 	s.setting.Store(setting)
@@ -459,10 +495,26 @@ func (s *Store) Import(raw []byte, apply func(*Setting) error) error {
 // its bridges carry are checked on their own and then dropped, since they are
 // not taken, so two of them being the same is not a problem; the setting it
 // returns has bridges without a mac.
-func (s *Store) parse(raw []byte) (*Setting, error) {
+//
+// One payload is parsed at a time; the others wait their turn, and one whose
+// caller goes away while it waits is not parsed. A payload too deep or too
+// wide (platform.CheckTOML) is refused before it waits: that check is quick.
+func (s *Store) parse(ctx context.Context, raw []byte) (*Setting, error) {
 	if len(raw) == 0 {
 		return nil, invalid(fmt.Errorf("payload is empty"))
 	}
+	if err := platform.CheckTOML(raw); err != nil {
+		return nil, invalid(within("parse", err))
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case s.parsing <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-s.parsing }()
 	setting := &Setting{}
 	var ps problems
 	complete, err := decodeStrict(raw, setting)
@@ -482,10 +534,25 @@ func (s *Store) parse(raw []byte) (*Setting, error) {
 	return setting, nil
 }
 
+// persist writes setting to the file, unless it is too large to read back.
 func (s *Store) persist(setting *Setting) error {
-	data, err := setting.Encode()
+	data, err := encodeChecked(setting)
 	if err != nil {
 		return err
 	}
 	return platform.AtomicWrite(s.settingPath, data, settingFileMode)
+}
+
+// encodeChecked encodes setting as the file would have it, and refuses it,
+// as invalid, when a load could not read it back: more keys, tables and array
+// values than platform.MaxTOMLItems.
+func encodeChecked(setting *Setting) ([]byte, error) {
+	data, err := setting.Encode()
+	if err != nil {
+		return nil, err
+	}
+	if err := platform.CheckTOML(data); err != nil {
+		return nil, invalid(fmt.Errorf("the setting would be too large to write: %w", err))
+	}
+	return data, nil
 }

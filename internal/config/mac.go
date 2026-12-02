@@ -47,11 +47,14 @@ func randomMAC() string {
 	return net.HardwareAddr(b).String()
 }
 
-// sameMAC compares two macs of the setting, whatever their case.
-func sameMAC(a, b string) bool {
-	x, errX := ParseMAC(a)
-	y, errY := ParseMAC(b)
-	return errX == nil && errY == nil && string(x) == string(y)
+// macKey is a mac of the setting as compared, whatever its case; "" for one
+// that does not parse.
+func macKey(s string) string {
+	mac, err := ParseMAC(s)
+	if err != nil {
+		return ""
+	}
+	return string(mac)
 }
 
 // bridges returns the names of the bridges of s, sorted.
@@ -80,25 +83,26 @@ func (s *Setting) MissingMACs() []string {
 // bridge of s has, and returns their names, sorted.
 func (s *Setting) fillMACs() []string {
 	missing := s.MissingMACs()
+	if len(missing) == 0 {
+		return nil
+	}
+	taken := map[string]bool{}
+	for _, name := range s.bridges() {
+		if k := macKey(s.Network.Interface[name].MAC); k != "" {
+			taken[k] = true
+		}
+	}
 	for _, name := range missing {
 		mac := randomMAC()
-		for s.macTaken(mac) {
+		for taken[macKey(mac)] {
 			mac = randomMAC()
 		}
+		taken[macKey(mac)] = true
 		ifc := s.Network.Interface[name]
 		ifc.MAC = mac
 		s.Network.Interface[name] = ifc
 	}
 	return missing
-}
-
-func (s *Setting) macTaken(mac string) bool {
-	for _, name := range s.bridges() {
-		if sameMAC(s.Network.Interface[name].MAC, mac) {
-			return true
-		}
-	}
-	return false
 }
 
 // takeMACs sets the mac of every bridge of s to that of the bridge of the
