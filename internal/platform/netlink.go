@@ -42,6 +42,32 @@ type Link struct {
 	// the same form. The kernel sends it only for a device that has one: a
 	// NIC, not a bridge, a veth or a VLAN.
 	PermMAC string
+	// Stats are the device's counters from IFLA_STATS64, the ones
+	// /proc/net/dev shows: since boot, or since the device was created.
+	Stats LinkStats
+}
+
+// LinkStats is the first part of struct rtnl_link_stats64.
+type LinkStats struct {
+	RxPackets, TxPackets uint64
+	RxBytes, TxBytes     uint64
+	RxErrors, TxErrors   uint64
+	RxDropped, TxDropped uint64
+}
+
+// parseStats64 reads the counters LinkStats has from the start of a struct
+// rtnl_link_stats64; a shorter one leaves them zero.
+func parseStats64(b []byte) LinkStats {
+	if len(b) < 8*8 {
+		return LinkStats{}
+	}
+	v := func(i int) uint64 { return ne.Uint64(b[i*8:]) }
+	return LinkStats{
+		RxPackets: v(0), TxPackets: v(1),
+		RxBytes: v(2), TxBytes: v(3),
+		RxErrors: v(4), TxErrors: v(5),
+		RxDropped: v(6), TxDropped: v(7),
+	}
 }
 
 // Loopback is IFF_LOOPBACK.
@@ -333,6 +359,8 @@ func parseLink(b []byte) (Link, error) {
 			l.MAC = net.HardwareAddr(ad.Bytes()).String()
 		case unix.IFLA_PERM_ADDRESS:
 			l.PermMAC = net.HardwareAddr(ad.Bytes()).String()
+		case unix.IFLA_STATS64:
+			l.Stats = parseStats64(ad.Bytes())
 		case unix.IFLA_LINKINFO:
 			ad.Nested(func(nad *netlink.AttributeDecoder) error {
 				parseLinkInfo(nad, &l)

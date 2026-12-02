@@ -228,6 +228,43 @@ func TestPerfState(t *testing.T) {
 	}
 }
 
+// TestPerfCounters measures what the resource sample asks of netctl every
+// cpu_sample_interval: one link dump, the counters with it.
+func TestPerfCounters(t *testing.T) {
+	for _, total := range []int{10, 100, 1000} {
+		t.Run(fmt.Sprint(total), func(t *testing.T) {
+			managed := min(25, total)
+			ns, p := managedHost(t, total, managed, nil)
+			nl := &counted{Linker: ns.nl}
+			c := New(p, nl, platform.Systemctl{Path: "systemctl", Run: &fake.Runner{}})
+			s := &config.Setting{}
+			if got := len(c.Counters(s)); got != total+1 {
+				t.Fatalf("Counters listed %d interfaces, want all %d and lo", got, total)
+			}
+			const rounds = 100
+			nl.reads.Store(0)
+			took := make([]time.Duration, rounds)
+			cpu := cpuTime()
+			for i := range took {
+				start := time.Now()
+				c.Counters(s)
+				took[i] = time.Since(start)
+			}
+			cpu = cpuTime() - cpu
+			slices.Sort(took)
+			reads := float64(nl.reads.Load()) / rounds
+			t.Logf("%4d devices, %d managed: Counters p50 %v, p95 %v, max %v, cpu %v per call; %.0f netlink requests per call",
+				total, managed, took[rounds/2], took[rounds*95/100], took[rounds-1], cpu/rounds, reads)
+			if reads != 1 {
+				t.Errorf("%.1f netlink requests per Counters, want 1 whatever the number of interfaces", reads)
+			}
+			if p95 := took[rounds*95/100]; p95 > 50*time.Millisecond {
+				t.Errorf("Counters p95 %v, want under 50ms", p95)
+			}
+		})
+	}
+}
+
 // watcher runs Watch as the daemon does, with the server's push: notify
 // kicks a timer that, once events have settled for Settle, re-reads State and
 // pushes when it changed.

@@ -586,12 +586,39 @@ message DiskUsage {
   string alias = 5;
 }
 
+// 一張網路介面的流量。數字是核心的（和 /proc/net/dev、ip -s link 相同），單位是
+// bytes 與封包，要顯示 bit/s 由前端乘 8。bridge 與它的 port、vlan 與它的 parent
+// 會算到同一個封包，數字不互相扣除，不要把所有介面加總。
+message InterfaceUsage {
+  // 介面對外的名稱，和 NetworkInterface.name 相同，前端用它對回 NetworkGet 的那一列。
+  string name = 1;
+  // 核心的累計數字：從開機、或這個裝置建立以來。裝置被刪掉重建就從 0 開始；裝置不
+  // 在時都是 0。
+  uint64 rx_bytes   = 2;
+  uint64 tx_bytes   = 3;
+  uint64 rx_packets = 4;
+  uint64 tx_packets = 5;
+  uint64 rx_errors  = 6;
+  uint64 tx_errors  = 7;
+  uint64 rx_dropped = 8;
+  uint64 tx_dropped = 9;
+  // 速率：這一次取樣和上一次取樣之間的平均，單位是每秒，取樣間隔是 [monitor]
+  // cpu_sample_interval。第一次看到這個裝置（介面剛出現、裝置重建）的那一輪，以及
+  // 累計數字比上次小的那一個，回 0。
+  double rx_bytes_per_sec   = 10;
+  double tx_bytes_per_sec   = 11;
+  double rx_packets_per_sec = 12;
+  double tx_packets_per_sec = 13;
+}
+
 message ResourceSnapshot {
   CPUUsage cpu = 1;
   MemoryUsage memory = 2;
   repeated DiskUsage disks = 3;
   uint64 uptime_seconds = 4;
   google.protobuf.Timestamp at = 5;
+  // 一筆 = NetworkGet 列出的一張介面，名稱與順序也相同。
+  repeated InterfaceUsage interfaces = 6;
 }
 
 // ============================================================================

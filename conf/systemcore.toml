@@ -134,9 +134,10 @@ timezone_file  = "/etc/timezone"
 localtime_file = "/etc/localtime"
 state_dir      = "/var/lib/systemcore"
 
-# 兩個 interval 各管一件事：cpu_sample_interval 是讀 /proc 的頻率，也是
-# MonitorResourceStream 推送的頻率（每次取樣就推一筆）；service_check_interval 是
-# systemctl 健康取樣的頻率，ServiceListStream 在每次取樣後推送。
+# 兩個 interval 各管一件事：cpu_sample_interval 是讀 /proc 與網路介面流量的頻率，也是
+# MonitorResourceStream 推送的頻率（每次取樣就推一筆）；流量的速率是相鄰兩次取樣的
+# 平均。service_check_interval 是 systemctl 健康取樣的頻率，ServiceListStream 在每次
+# 取樣後推送。
 #
 # 下限都是 1s。/proc 的計數器在一秒內不會有意義的變化，設成幾毫秒只會讓取樣與
 # systemctl 輪詢空轉；0 更糟，那是把迴圈變成 busy wait。

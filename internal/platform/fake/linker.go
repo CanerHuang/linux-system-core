@@ -199,6 +199,18 @@ func usableMAC(mac net.HardwareAddr) bool {
 	return false
 }
 
+// SetStats sets the counters of the link name. The kernel sends no event for
+// them, and neither does this.
+func (f *Linker) SetStats(name string, st platform.LinkStats) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.links {
+		if f.links[i].Name == name {
+			f.links[i].Stats = st
+		}
+	}
+}
+
 // SetLink overwrites a link's state and emits the event a kernel would.
 //
 // Taking IFF_UP away does to the link what the kernel does with

@@ -99,6 +99,7 @@ func newHarness(t *testing.T, edit func(params string) string) *harness {
 	sc := platform.Systemctl{Path: p.Paths.Systemctl, Run: h.run}
 	sampler := monitor.NewSampler(p, sc)
 	net := netctl.New(p, h.nl, sc)
+	sampler.Interfaces = func() []netctl.Counters { return net.Counters(store.Setting()) }
 	fw := fwctl.New(p, h.run)
 	net.ForwardAfter(fw.MayForward4, fw.MayForward6)
 	services := svcctl.New(p, sc)

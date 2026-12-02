@@ -393,16 +393,37 @@ func printResources(w io.Writer, r *api.ResourceSnapshot) {
 	fmt.Fprintf(w, "\nmemory  %s of %s used (%.1f%%), %s available\n",
 		size(m.GetUsedBytes()), size(m.GetTotalBytes()), m.GetUsedPercent(), size(m.GetAvailableBytes()))
 	fmt.Fprintf(w, "uptime  %s\n", uptime(r.GetUptimeSeconds()))
-	if len(r.GetDisks()) == 0 {
+	if len(r.GetDisks()) > 0 {
+		rows := make([][]string, len(r.GetDisks()))
+		for i, d := range r.GetDisks() {
+			rows[i] = []string{d.GetAlias(), d.GetMount(), size(d.GetUsedBytes()), size(d.GetTotalBytes()),
+				fmt.Sprintf("%.1f%%", d.GetUsedPercent())}
+		}
+		fmt.Fprintln(w)
+		table(w, []string{"DISK", "MOUNT", "USED", "SIZE", "USE"}, rows)
+	}
+	printInterfaceUsage(w, r.GetInterfaces())
+}
+
+// printInterfaceUsage shows each interface's rates, totals, and the errors
+// and drops as received/sent.
+func printInterfaceUsage(w io.Writer, ifcs []*api.InterfaceUsage) {
+	if len(ifcs) == 0 {
 		return
 	}
-	rows := make([][]string, len(r.GetDisks()))
-	for i, d := range r.GetDisks() {
-		rows[i] = []string{d.GetAlias(), d.GetMount(), size(d.GetUsedBytes()), size(d.GetTotalBytes()),
-			fmt.Sprintf("%.1f%%", d.GetUsedPercent())}
+	rows := make([][]string, len(ifcs))
+	for i, u := range ifcs {
+		rows[i] = []string{u.GetName(), perSec(u.GetRxBytesPerSec(), u.GetRxPacketsPerSec()),
+			perSec(u.GetTxBytesPerSec(), u.GetTxPacketsPerSec()), size(u.GetRxBytes()), size(u.GetTxBytes()),
+			fmt.Sprintf("%d/%d", u.GetRxErrors(), u.GetTxErrors()), fmt.Sprintf("%d/%d", u.GetRxDropped(), u.GetTxDropped())}
 	}
 	fmt.Fprintln(w)
-	table(w, []string{"DISK", "MOUNT", "USED", "SIZE", "USE"}, rows)
+	table(w, []string{"INTERFACE", "RX RATE", "TX RATE", "RX TOTAL", "TX TOTAL", "ERRORS RX/TX", "DROPPED RX/TX"}, rows)
+}
+
+// perSec is a byte rate and a packet rate, as in "1.2 MiB/s 830 p/s".
+func perSec(bytes, packets float64) string {
+	return fmt.Sprintf("%s/s %.0f p/s", size(uint64(bytes)), packets)
 }
 
 func printResets(w io.Writer, actions []*api.ResetAction) {

@@ -52,6 +52,20 @@ func (f *fakeAPI) SystemStateGet(context.Context, *emptypb.Empty) (*api.SystemSt
 		Firewall: &api.FirewallState{State: "in_place"}}, nil
 }
 
+func (f *fakeAPI) MonitorResource(context.Context, *emptypb.Empty) (*api.ResourceSnapshot, error) {
+	return &api.ResourceSnapshot{
+		Cpu:           &api.CPUUsage{AvgPercent: 12.5},
+		Memory:        &api.MemoryUsage{TotalBytes: 4 << 30, UsedBytes: 1 << 30, AvailableBytes: 3 << 30, UsedPercent: 25},
+		UptimeSeconds: 3700,
+		Disks:         []*api.DiskUsage{{Alias: "system", Mount: "/", TotalBytes: 10 << 30, UsedBytes: 5 << 30, UsedPercent: 50}},
+		Interfaces: []*api.InterfaceUsage{
+			{Name: "mgmt", RxBytes: 3 << 30, TxBytes: 2 << 20, RxPackets: 9, TxPackets: 8, RxErrors: 1, TxErrors: 2,
+				RxDropped: 3, TxDropped: 4, RxBytesPerSec: 1.5 * (1 << 20), TxBytesPerSec: 512, RxPacketsPerSec: 830.4, TxPacketsPerSec: 2},
+			{Name: "br0"},
+		},
+	}, nil
+}
+
 func (f *fakeAPI) NetworkGet(context.Context, *emptypb.Empty) (*api.NetworkState, error) {
 	zero, two := uint32(0), uint32(2)
 	return &api.NetworkState{
@@ -191,6 +205,25 @@ func TestNetworkTables(t *testing.T) {
 	routes := runCtl(t, "", false, "--unix", sock, "route")
 	if !strings.Contains(routes.stdout, "METRIC") || !strings.Contains(routes.stdout, "mgmt       10") {
 		t.Errorf("route:\n%s", routes.stdout)
+	}
+}
+
+// TestMonitorTable: the interfaces come after the disks, a line each.
+func TestMonitorTable(t *testing.T) {
+	sock := serveUnix(t, &fakeAPI{})
+	r := runCtl(t, "", false, "--unix", sock, "monitor")
+	if r.code != 0 {
+		t.Fatalf("exit %d: %s", r.code, r.stderr)
+	}
+	disks, ifcs := strings.Index(r.stdout, "DISK "), strings.Index(r.stdout, "INTERFACE ")
+	if disks < 0 || ifcs < disks {
+		t.Errorf("the interfaces are not after the disks:\n%s", r.stdout)
+	}
+	for _, want := range []string{"RX RATE", "TX RATE", "RX TOTAL", "TX TOTAL", "ERRORS RX/TX", "DROPPED RX/TX",
+		"1.5 MiB/s 830 p/s", "512 B/s 2 p/s", "3.0 GiB", "2.0 MiB", "1/2", "3/4", "0 B/s 0 p/s"} {
+		if !strings.Contains(r.stdout, want) {
+			t.Errorf("monitor lacks %q:\n%s", want, r.stdout)
+		}
 	}
 }
 

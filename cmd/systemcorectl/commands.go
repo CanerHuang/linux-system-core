@@ -76,7 +76,7 @@ var commands = []command{
 	{"service start", "<name>", "enable a service and start it", serviceChange("start")},
 	{"service stop", "<name>", "disable a service and stop it", serviceChange("stop")},
 	{"service restart", "<name>", "restart a running service", serviceChange("restart")},
-	{"monitor", "", "CPU, memory, disks and uptime", cmdMonitor},
+	{"monitor", "", "CPU, memory, disks, uptime and network interface traffic", cmdMonitor},
 	{"reset list", "", "the reset actions the params file declares", cmdResetList},
 	{"config export", "[-o file]", "the setting file as it is on the box", cmdConfigExport},
 	{"config validate", "<file|->", "check a setting file without applying it", cmdConfigValidate},

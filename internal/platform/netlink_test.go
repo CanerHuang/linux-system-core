@@ -625,3 +625,49 @@ func TestParseLinkAddresses(t *testing.T) {
 		t.Errorf("mac %q perm %q", l.MAC, l.PermMAC)
 	}
 }
+
+// TestLinkStats: the counters a link dump carries are the device's, the ones
+// /proc/net/dev shows.
+func TestLinkStats(t *testing.T) {
+	inNetns(t, func(n *Netlink) {
+		d := addDummy(t, n, "sct0")
+		// No IPv6, so nothing but what the test sends goes out on it.
+		if err := n.ConfSet(IPv6Disable, "sct0", 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := n.LinkSetUp(d.Index); err != nil {
+			t.Fatal(err)
+		}
+		if err := n.AddrAdd(d.Index, netip.MustParsePrefix("10.9.9.1/24")); err != nil {
+			t.Fatal(err)
+		}
+		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unix.Close(fd)
+		to := &unix.SockaddrInet4{Port: 9, Addr: [4]byte{10, 9, 9, 2}}
+		for range 3 {
+			if err := unix.Sendto(fd, make([]byte, 100), 0, to); err != nil {
+				t.Fatal(err)
+			}
+		}
+		l, err := n.LinkByName("sct0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 100 bytes of payload, 8 of UDP, 20 of IPv4 and 14 of Ethernet.
+		if l.Stats.TxPackets != 3 || l.Stats.TxBytes != 3*142 || l.Stats.RxPackets != 0 {
+			t.Errorf("stats %+v", l.Stats)
+		}
+		links, err := n.LinkList()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, other := range links {
+			if other.Name == "sct0" && other.Stats != l.Stats {
+				t.Errorf("dump %+v, get %+v", other.Stats, l.Stats)
+			}
+		}
+	})
+}

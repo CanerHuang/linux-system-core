@@ -240,6 +240,23 @@ func resourcesToPB(r monitor.ResourceSnapshot) *api.ResourceSnapshot {
 			UsedPercent: d.UsedPercent,
 		})
 	}
+	for _, u := range r.Interfaces {
+		out.Interfaces = append(out.Interfaces, &api.InterfaceUsage{
+			Name:            u.Name,
+			RxBytes:         u.Counters.RxBytes,
+			TxBytes:         u.Counters.TxBytes,
+			RxPackets:       u.Counters.RxPackets,
+			TxPackets:       u.Counters.TxPackets,
+			RxErrors:        u.Counters.RxErrors,
+			TxErrors:        u.Counters.TxErrors,
+			RxDropped:       u.Counters.RxDropped,
+			TxDropped:       u.Counters.TxDropped,
+			RxBytesPerSec:   u.RxBytesPerSec,
+			TxBytesPerSec:   u.TxBytesPerSec,
+			RxPacketsPerSec: u.RxPacketsPerSec,
+			TxPacketsPerSec: u.TxPacketsPerSec,
+		})
+	}
 	return out
 }
 

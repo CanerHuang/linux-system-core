@@ -9,6 +9,7 @@ import (
 
 	"systemcore/internal/config"
 	"systemcore/internal/platform"
+	"systemcore/internal/subsys/netctl"
 )
 
 type CPUUsage struct {
@@ -30,6 +31,8 @@ type ResourceSnapshot struct {
 	Disks  []DiskUsage
 	Uptime time.Duration
 	At     time.Time
+	// Interfaces are NetworkGet's, in its order.
+	Interfaces []InterfaceUsage
 }
 
 // ServiceHealth is one [service.*] as last sampled.
@@ -51,6 +54,11 @@ type Sampler struct {
 
 	Resources *Hub[ResourceSnapshot]
 	Services  *Hub[[]ServiceHealth]
+
+	// Interfaces reads every interface's counters, in NetworkGet's order.
+	// It is called once a sample, so it must be cheap and must not wait on a
+	// change being applied. Nil, the samples have no interfaces.
+	Interfaces func() []netctl.Counters
 
 	checkNow chan struct{}
 
@@ -118,8 +126,9 @@ const firstSample = 200 * time.Millisecond
 // every sample is pushed, there is no separate push timer.
 func (s *Sampler) resourceLoop(ctx context.Context) {
 	interval := s.p.Monitor.CPUSampleInterval.AsDuration()
-	prev, err := readCPUTimes()
-	if err != nil {
+	var st resourceState
+	var err error
+	if st.cpu, err = readCPUTimes(); err != nil {
 		log.Warn().Err(err).Msg("monitor: cannot read cpu times")
 	}
 	select {
@@ -127,9 +136,7 @@ func (s *Sampler) resourceLoop(ctx context.Context) {
 		return
 	case <-time.After(min(firstSample, interval)):
 	}
-	var first ResourceSnapshot
-	first, prev = s.sampleResources(prev)
-	s.Resources.Publish(first)
+	s.Resources.Publish(s.sampleResources(&st))
 	tick := time.NewTicker(interval)
 	defer tick.Stop()
 	for {
@@ -138,15 +145,20 @@ func (s *Sampler) resourceLoop(ctx context.Context) {
 			return
 		case <-tick.C:
 		}
-		var snap ResourceSnapshot
-		snap, prev = s.sampleResources(prev)
-		s.Resources.Publish(snap)
+		s.Resources.Publish(s.sampleResources(&st))
 	}
+}
+
+// resourceState is what a sample keeps for the next to compare with.
+type resourceState struct {
+	cpu    []cpuTimes
+	ifaces map[string]ifaceSeen
 }
 
 // sampleResources never fails as a whole: a part that cannot be read is
 // reported as zero, so a broken /proc/meminfo does not also hide the disks.
-func (s *Sampler) sampleResources(prev []cpuTimes) (ResourceSnapshot, []cpuTimes) {
+func (s *Sampler) sampleResources(st *resourceState) ResourceSnapshot {
+	prev := st.cpu
 	snap := ResourceSnapshot{At: time.Now()}
 	cur, err := readCPUTimes()
 	if err != nil {
@@ -174,10 +186,14 @@ func (s *Sampler) sampleResources(prev []cpuTimes) (ResourceSnapshot, []cpuTimes
 	if snap.Uptime, err = readUptime(); err != nil {
 		log.Debug().Err(err).Msg("monitor: uptime read failed")
 	}
-	if cur == nil {
-		cur = prev
+	if s.Interfaces != nil {
+		counters := s.Interfaces()
+		snap.Interfaces, st.ifaces = interfaceUsage(counters, time.Now(), st.ifaces)
 	}
-	return snap, cur
+	if cur != nil {
+		st.cpu = cur
+	}
+	return snap
 }
 
 // healthLoop checks every declared service at start and then each

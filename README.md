@@ -71,6 +71,7 @@ apt install systemd iptables tzdata openssh-server snmpd systemd-timesyncd
 ```
 systemcorectl status                 # 一次看全部
 systemcorectl network -o wide        # 介面的所有欄位
+systemcorectl monitor                # CPU、記憶體、磁碟、開機時間與介面的流量
 systemcorectl service restart ssh
 systemcorectl config export -o backup.toml
 systemcorectl config import backup.toml   # 先驗證，再要求確認；腳本裡加 --yes
@@ -88,6 +89,12 @@ systemcorectl --json route           # 原始的 API 回應
 - **reflection**：`[server.grpc].reflection = true` 開啟 server reflection，grpcurl 不帶 proto 就能列出與呼叫整個 API。出廠關閉；它揭露整個 API 介面，TCP 是 plaintext 時不要開。
 - **憑證輪替不用重啟**：每次 TLS 握手前檢查 cert、key、client_ca 有沒有換（stat，跟著符號連結走，ACME 換連結也算），有就重讀。cert 與 key 換到一半讀不進來時沿用舊的並記一行 ERROR，兩個都換好後的第一個握手就用新的；mtls 換了 client_ca，舊 CA 簽的用戶端憑證從下一個握手起被拒。
 - **首筆監控**：啟動後約 0.2 秒就有第一筆資源快照，MonitorResource 不必等一整個 `cpu_sample_interval`。
+- **網路介面的流量**：MonitorResource／MonitorResourceStream 的 `interfaces`，一筆是 NetworkGet 列出的一張介面，名稱與順序相同。
+  - 累計數字是核心的（和 `/proc/net/dev`、`ip -s link` 相同），從開機或裝置建立以來；vlan、bridge 被刪掉重建就從 0 開始。裝置不在時那一列照樣有，數字都是 0。
+  - 速率是相鄰兩次取樣之間的平均，每秒，取樣間隔就是 `[monitor] cpu_sample_interval`。介面第一次出現、裝置重建的那一輪，以及累計數字比上次小的那一個，速率是 0。
+  - 單位是 bytes 與封包，要顯示 bit/s 就乘 8。沒有連線速率、歷史紀錄與告警：趨勢圖由前端自己累積 stream 的資料。
+  - bridge 與它的 port、vlan 與它的 parent 會算到同一個封包，數字不互相扣除，不要把所有介面加總。
+  - 每次取樣做一次 netlink 的介面列表（和 NetworkGet 一樣），不拿設定的鎖，變更進行中也照常取樣。
 
 ## 開機順序
 

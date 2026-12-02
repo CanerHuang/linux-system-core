@@ -49,6 +49,10 @@ type InterfaceState struct {
 	// MAC is the device's address as the kernel has it, whatever the
 	// setting says.
 	MAC string
+
+	// index and stats are the device's, for Counters.
+	index int
+	stats platform.LinkStats
 }
 
 // State reads every managed interface, and then every device that is listed
@@ -57,11 +61,45 @@ type InterfaceState struct {
 // cannot be read is reported as not present rather than failing the whole
 // call: one missing NIC should not hide the others.
 func (c *Controller) State(s *config.Setting) []InterfaceState {
-	pl := newPlan(c.p, s)
 	links, err := c.nl.LinkList()
 	if err != nil {
 		log.Warn().Err(err).Msg("netctl: cannot list links; reporting every interface as not present")
 	}
+	return c.stateOf(s, links)
+}
+
+// Counters is one interface's kernel counters, for the resource sample.
+type Counters struct {
+	// Name is the one State reports the interface by.
+	Name string
+	// Present is false when the device is not there; Index and Stats are
+	// then zero.
+	Present bool
+	// Index is the device's ifindex: a device made again under the same name
+	// has a new one.
+	Index int
+	Stats platform.LinkStats
+}
+
+// Counters lists, in State's order and by State's names, every interface's
+// counters, from one link dump. A dump that fails is logged at debug level,
+// every interface then not present: the resource sample runs every
+// cpu_sample_interval and must not fill the log.
+func (c *Controller) Counters(s *config.Setting) []Counters {
+	links, err := c.nl.LinkList()
+	if err != nil {
+		log.Debug().Err(err).Msg("netctl: cannot list links for their counters")
+	}
+	states := c.stateOf(s, links)
+	out := make([]Counters, len(states))
+	for i, st := range states {
+		out[i] = Counters{Name: st.Name, Present: st.Present, Index: st.index, Stats: st.stats}
+	}
+	return out
+}
+
+func (c *Controller) stateOf(s *config.Setting, links []platform.Link) []InterfaceState {
+	pl := newPlan(c.p, s)
 	byName := make(map[string]platform.Link, len(links))
 	for _, l := range links {
 		byName[l.Name] = l
@@ -116,6 +154,8 @@ func live(st *InterfaceState, l platform.Link) {
 	st.Carrier = l.Carrier()
 	st.OperStatus = l.OperStatus()
 	st.MAC = l.MAC
+	st.index = l.Index
+	st.stats = l.Stats
 }
 
 // listable reports a device that may appear under its own name: it is not

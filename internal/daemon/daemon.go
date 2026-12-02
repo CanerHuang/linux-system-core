@@ -73,6 +73,9 @@ func Run(ctx context.Context, store *config.Store) error {
 	power := powerFunc(p.System.Power.Delay.AsDuration(), sc)
 	sampler := monitor.NewSampler(p, sc)
 	net := netctl.New(p, nl, sc)
+	// The setting is read as published, without the writer lock, so a
+	// change being applied does not hold a sample up.
+	sampler.Interfaces = func() []netctl.Counters { return net.Counters(store.Setting()) }
 	fw := fwctl.New(p, run)
 	net.ForwardAfter(fw.MayForward4, fw.MayForward6)
 	dns := dnsctl.New(p, sc)
