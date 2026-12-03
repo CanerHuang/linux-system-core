@@ -45,8 +45,11 @@ apt install systemd iptables tzdata openssh-server snmpd systemd-timesyncd
   - IPv4 轉送看的是封包進來的那張介面，要讓 LAN 與 WAN 互通，兩張的 `ip_forward` 都要開。要開的轉送在防火牆步驟之後才寫，防火牆啟用而 IPv4 的過濾不在位（見「防火牆套用失敗時」）時先不開（記 ERROR），等在位才開；防火牆啟用時 FORWARD 的政策是 DROP，只開轉送不會讓封包通過，還要有放行規則。
   - docker 啟動時會把整機的 IPv4 轉送打開（`net.ipv4.ip_forward = 1` 會把每張介面的 `forwarding` 都設成 1），介面上寫的 `ip_forward = 0` 會被蓋掉，直到下一次收斂（改設定、介面重新出現或 daemon 重啟）。
 - **網卡的速度（autoneg、speed、duplex）**：setting 的實體網卡可以設自動協商、自動協商但只公告一種速率與雙工（1000 Mb/s 的銅線用這種），或強制速率與雙工；gRPC 用 `NetworkInterfaceLinkSet`。寫法與規則見 `conf/systemcore.toml` 的 `[default_setting]` 說明。讀與設都用 ethtool 的 ioctl，不需要 `ethtool` 指令。
-  - 每次收斂先讀網卡目前的設定，已經符合就不動；被別人改掉的，下一次收斂設回去。網卡沒有符合的模式、驅動不支援或拒絕，變更回 FailedPrecondition 並退回。
-  - 強制的速率，很多驅動在沒有 link 時讀不到。這時以 daemon 這次執行中自己最後設的為準：一樣就不動，不一樣、或 daemon 剛啟動還沒設過，就設一次。
+  - 每次收斂先讀網卡目前的設定，已經符合就不動；被別人改掉的，下一次收斂設回去。網卡沒有符合的模式、驅動不支援或拒絕，變更回 FailedPrecondition 並退回。強制的速率與雙工也先對網卡回報的模式檢查，網卡沒有的不送給驅動；網卡一個模式都沒回報（virtio、tun 這類）時交給驅動決定。
+  - 驅動拒絕時，網卡寫回設之前的樣子：有的驅動在拒絕之前已經改了自己的狀態（igb 先把自動協商關掉）。寫回去會讓 link 重新協商一次；寫不回去時，錯誤訊息會說網卡沒有回到原本的樣子。
+  - 對 `NetworkGet` 列出但還沒納管的網卡設速度，就是開始納管：位址改由 setting 決定，預設啟用所以設成 UP，mask `ifup@<裝置>`。三個都不帶只是拿掉速度設定，不是取消納管；取消納管用 `NetworkInterfaceDelete`，link 的 UP 與 mask 不會改回去。
+  - 驅動回報的和設定對不上、網卡其實已經照設定設好，有兩種情況：強制的速率，很多驅動在沒有 link 時讀不到；有的驅動把要求換成別的寫法，例如 igb 把強制 1000/full 換成自動協商、只公告 1000/full。這時以 daemon 這次執行中設完之後讀到的為準：設定沒改、網卡還是那個樣子就不動；不一樣、或 daemon 剛啟動還沒設過，就設一次。
+  - 強制 1000/full 在 igb 這類網卡上實際就是自動協商只公告 1000/full，而且 daemon 每次啟動會多設一次，link 斷一下；要固定 1000 Mb/s，直接寫 `autoneg = true`、`speed = 1000`、`duplex = "full"` 那一種。
   - `NetworkGet` 帶設定值，以及驅動回報的實際速率、雙工與網卡支援的模式（`link_speed_mbps`、`link_duplex`、`link_modes`）。虛擬機的網卡（virtio）多半讀不到速率，是 0。
   - ⚠ 改管理介面的速度會讓 link 重新協商，連線會斷一下；強制的速度和對面的交換器不合時 link 起不來，就連不回來，沒有自動退回。
   - ⚠ 從設定拿掉、`systemcore -release`、移除 systemCore，都不會把網卡改回自動協商，網卡維持最後的設定。

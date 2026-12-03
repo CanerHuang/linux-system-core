@@ -639,9 +639,18 @@ func (r *run) link(m *member) error {
 // when it has them. The NIC's are read first and only set when they differ:
 // each set makes the link negotiate again, which drops it for a moment.
 //
-// A forced link the driver does not report the speed or duplex of — many do
-// not while there is no link — is set unless this daemon set it so last on
-// this very device; after a start, once.
+// What the driver reports can differ from the setting while the NIC is set
+// as it says: many drivers do not report a forced speed while there is no
+// link, and some take a setting another way — igb takes 1000/full forced as
+// autonegotiation advertising 1000/full alone. Such a NIC is left alone when
+// this daemon set this very device to the same setting last and the NIC
+// still has what the driver reported right after (see
+// platform.LinkSettings.SameSettingsFor); otherwise, and once after a start,
+// it is set.
+//
+// A speed and duplex the NIC reports no mode for is not sent to the driver.
+// One the driver refuses, the NIC is put back as it was read (see
+// putBackLink), and what was kept of it stays when it is.
 func (r *run) linkSettings(m *member, link platform.Link) error {
 	want, ok := m.want.LinkWant()
 	if !ok || m.kind != "" {
@@ -662,32 +671,88 @@ func (r *run) linkSettings(m *member, link platform.Link) error {
 	if err != nil {
 		return hostErr(ErrRefused, "network.interface.%s: cannot be set to %v: %v", m.name, want, err)
 	}
-	set := linkSet{want: want, index: link.Index}
-	if cur.Unreported(want) && r.c.linkSet[m.device] == set {
-		changed = false
-	}
 	if !changed {
-		r.c.linkSet[m.device] = set
+		r.c.linkSet[m.device] = linkSet{want: want, index: link.Index, read: cur}
+		return nil
+	}
+	last, kept := r.c.linkSet[m.device]
+	if kept && last.want == want && last.index == link.Index && cur.SameSettingsFor(last.read, want) {
 		return nil
 	}
 	delete(r.c.linkSet, m.device)
 	if err := r.c.nl.SetLinkSettings(m.device, next); err != nil {
 		var errno unix.Errno
-		if errors.As(err, &errno) || errors.Is(err, platform.ErrLinkSettingsUnsupported) {
-			return hostErr(ErrRefused, "network.interface.%s: the driver refused %v: %v", m.name, want, errors.Unwrap(err))
+		if !errors.As(err, &errno) && !errors.Is(err, platform.ErrLinkSettingsUnsupported) {
+			return opErr(m, "set the link settings", err)
 		}
-		return opErr(m, "set the link settings", err)
+		refused := fmt.Sprintf("network.interface.%s: the driver refused %v: %v", m.name, want, linkCause(err))
+		if err := r.putBackLink(m, cur); err != nil {
+			return hostErr(ErrRefused, "%s; %v", refused, err)
+		}
+		if kept {
+			r.c.linkSet[m.device] = last
+		}
+		return hostErr(ErrRefused, "%s", refused)
 	}
-	r.c.linkSet[m.device] = set
-	log.Info().Str("interface", m.name).Stringer("link", want).Msg("netctl: link settings set")
+	// What the driver has once set is what the next converge compares with.
+	// Unread, nothing is kept and the next converge sets it again.
+	line := log.Info().Str("interface", m.name).Stringer("link", want)
+	if after, err := r.c.nl.LinkSettings(m.device); err != nil {
+		line = line.AnErr("read_back", err)
+	} else {
+		r.c.linkSet[m.device] = linkSet{want: want, index: link.Index, read: after}
+		if !after.SameSettingsFor(next, want) {
+			line = line.Stringer("reported", after)
+		}
+	}
+	line.Msg("netctl: link settings set")
 	return nil
 }
 
-// linkSet is the link this daemon last had a device on, by its ifindex: a
-// device made again is another.
+// putBackLink puts a NIC whose driver refused a setting back to was, its
+// settings as read before: a driver may change them on its way to refusing —
+// igb turns autonegotiation off first. It writes only when they differ, which
+// makes the link negotiate again. The error says how the NIC is not back.
+func (r *run) putBackLink(m *member, was platform.LinkSettings) error {
+	now, err := r.c.nl.LinkSettings(m.device)
+	if err == nil && now.SameSettings(was) {
+		return nil
+	}
+	if !was.Restorable() {
+		if err != nil {
+			return fmt.Errorf("the NIC may not be back as it was (%v): its link settings could not be read: %v", was, err)
+		}
+		return fmt.Errorf("the NIC is not back as it was (%v): it reads %v, and a speed the driver did not report cannot be written back", was, now)
+	}
+	if err := r.c.nl.SetLinkSettings(m.device, was); err != nil {
+		return fmt.Errorf("the NIC is not back as it was (%v): putting it back failed: %v", was, linkCause(err))
+	}
+	now, err = r.c.nl.LinkSettings(m.device)
+	switch {
+	case err != nil:
+		return fmt.Errorf("the NIC may not be back as it was (%v): put back, its link settings could not be read: %v", was, err)
+	case !now.SameSettings(was):
+		return fmt.Errorf("the NIC is not back as it was (%v): put back, it reads %v", was, now)
+	}
+	log.Info().Str("interface", m.name).Stringer("link", was).Msg("netctl: link settings put back after the driver refused")
+	return nil
+}
+
+// linkCause is the reason in an error from setting the link settings,
+// without the device the platform puts in front.
+func linkCause(err error) error {
+	if cause := errors.Unwrap(err); cause != nil {
+		return cause
+	}
+	return err
+}
+
+// linkSet is the link this daemon last had a device on, by its ifindex — a
+// device made again is another — with the settings the driver reported then.
 type linkSet struct {
 	want  platform.LinkWant
 	index int
+	read  platform.LinkSettings
 }
 
 // ownConf writes m's own kernel parameters. A refusal fails m in a strict

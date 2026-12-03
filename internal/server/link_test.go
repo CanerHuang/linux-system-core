@@ -83,8 +83,8 @@ func TestNetworkInterfaceLinkSet(t *testing.T) {
 			codes.FailedPrecondition, "its driver has no link settings"},
 		{"no such mode", &api.NetworkInterfaceLinkSetRequest{Name: "eth2", Autoneg: ptr(true), Speed: ptr(uint32(10)), Duplex: ptr("half")},
 			codes.FailedPrecondition, "cannot be set to autoneg 10/half"},
-		{"refused", &api.NetworkInterfaceLinkSetRequest{Name: "eth2", Autoneg: ptr(false), Speed: ptr(uint32(10)), Duplex: ptr("full")},
-			codes.FailedPrecondition, "the driver refused 10/full forced"},
+		{"no such mode, forced", &api.NetworkInterfaceLinkSetRequest{Name: "eth2", Autoneg: ptr(false), Speed: ptr(uint32(10)), Duplex: ptr("full")},
+			codes.FailedPrecondition, "cannot be set to 10/full forced"},
 		{"no such interface", &api.NetworkInterfaceLinkSetRequest{Name: "eth9", Autoneg: ptr(true)}, codes.NotFound, ""},
 	} {
 		if _, err := h.api.NetworkInterfaceLinkSet(ctx, tc.req); status.Code(err) != tc.code || !strings.Contains(status.Convert(err).Message(), tc.want) {
@@ -96,6 +96,33 @@ func TestNetworkInterfaceLinkSet(t *testing.T) {
 	}
 	if _, managed := h.store.Setting().Network.Interface["eth3"]; managed {
 		t.Error("a refused change left eth3 managed")
+	}
+}
+
+// TestNetworkInterfaceLinkSetRefusedPutBack: a driver that turns
+// autonegotiation off on its way to refusing, on a NIC without a link
+// setting: FailedPrecondition, the setting as it was, and the NIC too.
+func TestNetworkInterfaceLinkSetRefusedPutBack(t *testing.T) {
+	h := networkHarness(t)
+	ctx := context.Background()
+	gigabitNIC(h, "eth2")
+	before, err := h.nl.LinkSettings("eth2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, managed := h.store.Setting().Network.Interface["eth2"]
+	h.nl.Refuses("eth2", true, func(ls platform.LinkSettings) bool { return !ls.Autoneg && ls.Speed == 100 })
+	_, err = h.api.NetworkInterfaceLinkSet(ctx, &api.NetworkInterfaceLinkSetRequest{Name: "eth2", Autoneg: ptr(false), Speed: ptr(uint32(100)), Duplex: ptr("full")})
+	if msg := status.Convert(err).Message(); status.Code(err) != codes.FailedPrecondition ||
+		!strings.Contains(msg, "the driver refused 100/full forced") || strings.Contains(msg, "not back") {
+		t.Errorf("refused: %v", err)
+	}
+	if ifc, ok := h.store.Setting().Network.Interface["eth2"]; ok != managed || ifc.Autoneg != nil {
+		t.Errorf("the setting changed: %+v", ifc)
+	}
+	after, err := h.nl.LinkSettings("eth2")
+	if err != nil || !after.Autoneg || !slices.Equal(after.Advertising.Modes(), before.Advertising.Modes()) {
+		t.Errorf("the NIC is %v, was %v (%v)", after, before, err)
 	}
 }
 

@@ -62,8 +62,8 @@ type Controller struct {
 	// seenIndex is the ifindex each device had when it was last converged;
 	// a different one means the device was created anew in between.
 	seenIndex map[string]int
-	// linkSet is, by device, the link this daemon last set or found it on
-	// (see run.linkSettings).
+	// linkSet is, by device, the link this daemon last set or found it on,
+	// with what its driver reported then (see run.linkSettings).
 	linkSet map[string]linkSet
 	// confPrior holds what the interfaces' own kernel parameters were before
 	// the change being applied wrote them, for putting back should it fail.

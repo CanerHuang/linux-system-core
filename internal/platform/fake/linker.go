@@ -51,9 +51,23 @@ type Linker struct {
 	// conf is /proc/sys/net/*/conf, by "all", "default" and device name.
 	conf map[string]map[platform.ConfParam]int
 	// ethtool is the link settings of the devices that have them; unsaid
-	// those whose driver does not report a forced speed and duplex.
-	ethtool map[string]platform.LinkSettings
-	unsaid  map[string]bool
+	// those whose driver does not report a forced speed and duplex; asAutoneg
+	// the forced mode a driver takes as autonegotiation advertising it alone.
+	ethtool   map[string]platform.LinkSettings
+	unsaid    map[string]bool
+	asAutoneg map[string]platform.LinkMode
+	// readBack is the error the read right after the next set of a device
+	// fails with, once; unread holds it from that set to that read.
+	readBack, unread map[string]error
+	// refuse is, by device, what its driver refuses beyond what any does.
+	refuse map[string]refusal
+}
+
+// refusal is link settings a driver refuses, and whether it turns
+// autonegotiation off on its way to refusing them.
+type refusal struct {
+	refuses    func(platform.LinkSettings) bool
+	autonegOff bool
 }
 
 var _ platform.Linker = (*Linker)(nil)
@@ -237,10 +251,50 @@ func (f *Linker) Unsaid(name string) {
 	f.unsaid[name] = true
 }
 
+// TakesAsAutoneg makes the driver of name take m forced as autonegotiation
+// advertising m alone, as igb does with 1000/full: the set succeeds and the
+// link reads back autonegotiating.
+func (f *Linker) TakesAsAutoneg(name string, m platform.LinkMode) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.asAutoneg == nil {
+		f.asAutoneg = map[string]platform.LinkMode{}
+	}
+	f.asAutoneg[name] = m
+}
+
+// FailReadBack makes the read of name's link settings right after its next
+// successful set fail with err, once.
+func (f *Linker) FailReadBack(name string, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.readBack == nil {
+		f.readBack = map[string]error{}
+	}
+	f.readBack[name] = err
+}
+
+// Refuses makes the driver of name refuse, with EINVAL, the link settings
+// refuses says it does; with autonegOff it turns autonegotiation off first
+// and leaves it so, advertising nothing, as igb does with a speed it cannot
+// force.
+func (f *Linker) Refuses(name string, autonegOff bool, refuses func(platform.LinkSettings) bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.refuse == nil {
+		f.refuse = map[string]refusal{}
+	}
+	f.refuse[name] = refusal{refuses: refuses, autonegOff: autonegOff}
+}
+
 func (f *Linker) LinkSettings(name string) (platform.LinkSettings, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.Fail["link settings get"]; err != nil {
+		return platform.LinkSettings{}, err
+	}
+	if err, ok := f.unread[name]; ok {
+		delete(f.unread, name)
 		return platform.LinkSettings{}, err
 	}
 	ls, ok := f.ethtool[name]
@@ -255,9 +309,11 @@ func (f *Linker) LinkSettings(name string) (platform.LinkSettings, error) {
 
 // SetLinkSettings records "link settings <name> autoneg <modes>" or "link
 // settings <name> forced <speed>/<duplex>". It refuses, with EINVAL, what a
-// driver would: a forced speed and duplex among none of the NIC's modes, and
-// autonegotiation that advertises no mode. The link then runs at the
-// fastest mode advertised, or the forced one.
+// driver would — a forced speed and duplex among none of the modes of a NIC
+// that has some, and autonegotiation that advertises no mode — and what
+// Refuses names. The link then runs at the fastest mode advertised, or the
+// forced one; a mode TakesAsAutoneg names is taken as autonegotiation
+// advertising it.
 func (f *Linker) SetLinkSettings(name string, ls platform.LinkSettings) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -272,18 +328,35 @@ func (f *Linker) SetLinkSettings(name string, ls platform.LinkSettings) error {
 	if !ok {
 		return fmt.Errorf("%s: %w", name, platform.ErrLinkSettingsUnsupported)
 	}
+	if r, ok := f.refuse[name]; ok && r.refuses(ls) {
+		if r.autonegOff {
+			have.Autoneg, have.Advertising = false, nil
+			f.ethtool[name] = have
+		}
+		return fmt.Errorf("%s: link settings: %w", name, unix.EINVAL)
+	}
 	modes := have.Supported.Modes()
+	if m, ok := f.asAutoneg[name]; ok && !ls.Autoneg && m == (platform.LinkMode{Speed: ls.Speed, Duplex: ls.Duplex}) {
+		ls.Autoneg, ls.Advertising = true, platform.MaskOf(m)
+	}
 	if ls.Autoneg {
 		adv := ls.Advertising.Modes()
 		if len(adv) == 0 {
 			return fmt.Errorf("%s: link settings: %w", name, unix.EINVAL)
 		}
 		ls.Speed, ls.Duplex = adv[len(adv)-1].Speed, adv[len(adv)-1].Duplex
-	} else if !slices.Contains(modes, platform.LinkMode{Speed: ls.Speed, Duplex: ls.Duplex}) {
+	} else if len(modes) > 0 && !slices.Contains(modes, platform.LinkMode{Speed: ls.Speed, Duplex: ls.Duplex}) {
 		return fmt.Errorf("%s: link settings: %w", name, unix.EINVAL)
 	}
 	ls.Supported = have.Supported
 	f.ethtool[name] = ls
+	if err, ok := f.readBack[name]; ok {
+		delete(f.readBack, name)
+		if f.unread == nil {
+			f.unread = map[string]error{}
+		}
+		f.unread[name] = err
+	}
 	return nil
 }
 

@@ -5,6 +5,8 @@ import (
 	"os/exec"
 	"slices"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 var (
@@ -44,6 +46,9 @@ func TestAdjust(t *testing.T) {
 		{"autoneg, one mode", nic(), LinkWant{Autoneg: true, Speed: 100, Duplex: DuplexFull}, true, []LinkMode{m100f}, nil},
 		{"autoneg, a mode the NIC lacks", nic(), LinkWant{Autoneg: true, Speed: 100, Duplex: DuplexHalf}, false, nil, ErrNoLinkMode},
 		{"forced", nic(), LinkWant{Speed: 100, Duplex: DuplexFull}, true, nil, nil},
+		{"forced, a mode the NIC lacks", nic(), LinkWant{Speed: 10, Duplex: DuplexFull}, false, nil, ErrNoLinkMode},
+		{"forced, faster than the NIC", nic(), LinkWant{Speed: 2500, Duplex: DuplexFull}, false, nil, ErrNoLinkMode},
+		{"forced, no modes reported", LinkSettings{Autoneg: true}, LinkWant{Speed: 2500, Duplex: DuplexFull}, true, nil, nil},
 		{"forced, as it is", func() LinkSettings { l := nic(); l.Autoneg, l.Speed = false, 100; return l }(),
 			LinkWant{Speed: 100, Duplex: DuplexFull}, false, nil, nil},
 		{"forced, no link to say", func() LinkSettings { l := nic(); l.Autoneg, l.Speed, l.Duplex = false, 0, ""; return l }(),
@@ -80,23 +85,97 @@ func TestAdjust(t *testing.T) {
 	}
 }
 
-func TestUnreported(t *testing.T) {
-	forced := LinkWant{Speed: 100, Duplex: DuplexFull}
+func TestSameSettings(t *testing.T) {
+	forced100 := LinkSettings{Speed: 100, Duplex: DuplexFull}
 	for _, tc := range []struct {
 		name string
 		have LinkSettings
+		o    LinkSettings
+		want bool
+	}{
+		{"autoneg, same modes, other bits", nic(), func() LinkSettings { l := nic(); l.Advertising = MaskOf(m10h, m100f, m1000f); return l }(), true},
+		{"autoneg, other modes", nic(), LinkSettings{Autoneg: true, Advertising: MaskOf(m100f)}, false},
+		// igb refusing a forced speed turns autoneg off on its way.
+		{"autoneg turned off", LinkSettings{Speed: 1000, Duplex: DuplexFull}, nic(), false},
+		{"forced, same", forced100, forced100, true},
+		{"forced, another speed", LinkSettings{Speed: 10, Duplex: DuplexFull}, forced100, false},
+		{"forced, another duplex", LinkSettings{Speed: 100, Duplex: DuplexHalf}, forced100, false},
+		{"forced, unsaid now", LinkSettings{}, forced100, true},
+		{"forced, unsaid before", forced100, LinkSettings{}, true},
+	} {
+		if got := tc.have.SameSettings(tc.o); got != tc.want {
+			t.Errorf("%s: %v", tc.name, got)
+		}
+	}
+}
+
+func TestRestorable(t *testing.T) {
+	for _, tc := range []struct {
+		ls   LinkSettings
+		want bool
+	}{
+		{nic(), true},
+		{LinkSettings{Speed: 100, Duplex: DuplexFull}, true},
+		{LinkSettings{}, false},
+		{LinkSettings{Speed: 100}, false},
+	} {
+		if got := tc.ls.Restorable(); got != tc.want {
+			t.Errorf("%v: %v", tc.ls, got)
+		}
+	}
+}
+
+func TestSameSettingsFor(t *testing.T) {
+	forced := LinkWant{Speed: 100, Duplex: DuplexFull}
+	forced1000 := LinkWant{Speed: 1000, Duplex: DuplexFull}
+	auto := LinkWant{Autoneg: true}
+	// igb's answer to 1000/full forced: autonegotiation advertising that
+	// alone, with pause.
+	igb := LinkSettings{Autoneg: true, Advertising: MaskOf(m1000f).set(unix.ETHTOOL_LINK_MODE_Pause_BIT)}
+	one := LinkSettings{Autoneg: true, Advertising: MaskOf(m1000f)}
+	for _, tc := range []struct {
+		name string
+		have LinkSettings
+		o    LinkSettings
 		w    LinkWant
 		want bool
 	}{
-		{"forced, nothing said", LinkSettings{}, forced, true},
-		{"forced, speed alone said", LinkSettings{Speed: 100}, forced, true},
-		{"forced, another speed said", LinkSettings{Speed: 10}, forced, false},
-		{"forced, all said", LinkSettings{Speed: 100, Duplex: DuplexFull}, forced, false},
-		{"autonegotiating", LinkSettings{Autoneg: true}, forced, false},
-		{"autoneg wanted", LinkSettings{}, LinkWant{Autoneg: true}, false},
+		{"forced, nothing said", LinkSettings{}, LinkSettings{}, forced, true},
+		{"forced, speed alone said", LinkSettings{Speed: 100}, LinkSettings{}, forced, true},
+		{"forced, duplex alone said", LinkSettings{Speed: 100}, LinkSettings{Speed: 100, Duplex: DuplexFull}, forced, true},
+		{"forced, another speed said", LinkSettings{Speed: 10}, LinkSettings{}, forced, false},
+		{"forced, another duplex said", LinkSettings{Speed: 100, Duplex: DuplexHalf}, LinkSettings{}, forced, false},
+		{"forced, all said", LinkSettings{Speed: 100, Duplex: DuplexFull}, LinkSettings{Speed: 10}, forced, true},
+		{"forced, now autonegotiating", LinkSettings{Autoneg: true}, LinkSettings{}, forced, false},
+		{"taken as autoneg, still so, pause aside", one, igb, forced1000, true},
+		{"taken as autoneg, another bit of the mode", LinkSettings{Autoneg: true, Advertising: LinkModeMask{}.set(unix.ETHTOOL_LINK_MODE_1000baseKX_Full_BIT)}, igb, forced1000, false},
+		{"taken as autoneg, now advertising more", nic(), igb, forced1000, false},
+		{"taken as autoneg, now forced", LinkSettings{Speed: 1000, Duplex: DuplexFull}, igb, forced1000, false},
+		{"autoneg, same modes, other bits", nic(), func() LinkSettings { l := nic(); l.Advertising = MaskOf(m10h, m100f, m1000f); return l }(), auto, true},
+		{"autoneg wanted, reported forced, same", LinkSettings{Speed: 100}, LinkSettings{Speed: 100, Duplex: DuplexFull}, auto, true},
+		{"autoneg wanted, reported forced, unsaid before", LinkSettings{Speed: 100, Duplex: DuplexFull}, LinkSettings{}, auto, true},
+		{"autoneg wanted, reported forced, another speed", LinkSettings{Speed: 10}, LinkSettings{Speed: 100}, auto, false},
 	} {
-		if got := tc.have.Unreported(tc.w); got != tc.want {
+		if got := tc.have.SameSettingsFor(tc.o, tc.w); got != tc.want {
 			t.Errorf("%s: %v", tc.name, got)
+		}
+	}
+}
+
+func TestLinkSettingsString(t *testing.T) {
+	for _, tc := range []struct {
+		ls   LinkSettings
+		want string
+	}{
+		{LinkSettings{Autoneg: true, Advertising: LinkModeMask{}.set(unix.ETHTOOL_LINK_MODE_1000baseKX_Full_BIT)}, "autoneg 1000/full"},
+		{nic(), "autoneg 10/half,100/full,1000/full"},
+		{LinkSettings{Autoneg: true}, "autoneg, no mode advertised"},
+		{LinkSettings{Speed: 100, Duplex: DuplexFull}, "100/full forced"},
+		{LinkSettings{Speed: 100}, "100 forced, duplex not reported"},
+		{LinkSettings{}, "forced, speed not reported"},
+	} {
+		if got := tc.ls.String(); got != tc.want {
+			t.Errorf("%q, want %q", got, tc.want)
 		}
 	}
 }

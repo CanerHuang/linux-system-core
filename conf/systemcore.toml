@@ -642,7 +642,8 @@ reboot        = true
 # 拒絕。三個都不寫 = systemCore 不碰。合法的寫法只有三種：
 #   autoneg = true                                自動協商，公告網卡支援的全部模式
 #   autoneg = true， speed = 1000，duplex = "full"  自動協商，只公告這個速率與雙工
-#                                                 （1000 Mb/s 的銅線要用這種，不能強制）
+#                                                 （1000 Mb/s 的銅線要用這種；寫成強制時，有的
+#                                                 驅動拒絕，有的自己換成這一種）
 #   autoneg = false，speed = 100， duplex = "full"  強制
 # speed 是 Mb/s，duplex 是 "full" 或 "half"，兩個要一起寫。網卡支不支援在套用時才知道：
 # 沒有符合的模式、或驅動拒絕，就是變更失敗（gRPC 回 FailedPrecondition）並退回；開機時

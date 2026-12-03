@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -146,14 +147,43 @@ func (w LinkWant) String() string {
 	return fmt.Sprintf("%d/%s forced", w.Speed, w.Duplex)
 }
 
+// String is the link settings as the driver reports them, the modes
+// advertised when it autonegotiates.
+func (ls LinkSettings) String() string {
+	if ls.Autoneg {
+		modes := ls.Advertising.Modes()
+		if len(modes) == 0 {
+			return "autoneg, no mode advertised"
+		}
+		names := make([]string, len(modes))
+		for i, m := range modes {
+			names[i] = m.String()
+		}
+		return "autoneg " + strings.Join(names, ",")
+	}
+	switch {
+	case ls.Speed == 0:
+		return "forced, speed not reported"
+	case ls.Duplex == "":
+		return fmt.Sprintf("%d forced, duplex not reported", ls.Speed)
+	}
+	return fmt.Sprintf("%d/%s forced", ls.Speed, ls.Duplex)
+}
+
 // Adjust returns ls as w has it, and whether that differs from ls: a set
 // only when it does, since every set makes the link negotiate again. A forced
-// link whose speed or duplex the driver does not report differs: only the
-// caller can know whether it was set so (see Unreported). ErrNoLinkMode when
-// w advertises a speed and duplex the NIC has no mode for.
+// link whose speed or duplex the driver does not report differs, and so does
+// one the driver writes another way than w: only the caller can know whether
+// it was set so (see SameSettingsFor). ErrNoLinkMode when w advertises or
+// forces a speed and duplex the NIC has no mode for; forced, only when the
+// NIC reports its modes — virtual NICs report none, and their drivers decide.
 func (ls LinkSettings) Adjust(w LinkWant) (LinkSettings, bool, error) {
 	next := ls
 	if !w.Autoneg {
+		want := LinkMode{w.Speed, w.Duplex}
+		if modes := ls.Supported.Modes(); len(modes) > 0 && !slices.Contains(modes, want) {
+			return ls, false, fmt.Errorf("%v: %w", want, ErrNoLinkMode)
+		}
 		changed := ls.Autoneg || ls.Speed != w.Speed || ls.Duplex != w.Duplex
 		next.Autoneg, next.Speed, next.Duplex = false, w.Speed, w.Duplex
 		return next, changed, nil
@@ -175,14 +205,39 @@ func (ls LinkSettings) Adjust(w LinkWant) (LinkSettings, bool, error) {
 	return next, !ls.Autoneg || !sameModes(ls.Advertising, next.Advertising), nil
 }
 
-// Unreported reports a link forced as w has it as far as the driver says,
-// with the speed or the duplex it does not say — as many drivers do while
-// there is no link. Whether it is set so, the driver cannot tell.
-func (ls LinkSettings) Unreported(w LinkWant) bool {
-	if w.Autoneg || ls.Autoneg || ls.Speed != 0 && ls.Duplex != "" {
+// SameSettings reports whether ls has the settings o has, as far as the
+// driver says. The settings are compared, not the link:
+//   - autoneg is the same;
+//   - autonegotiating, so are the speeds and duplexes advertised;
+//   - forced, so are the speed and the duplex; one either side does not
+//     report — as many drivers do not while there is no link — counts as
+//     the same.
+func (ls LinkSettings) SameSettings(o LinkSettings) bool {
+	if ls.Autoneg != o.Autoneg {
 		return false
 	}
-	return (ls.Speed == 0 || ls.Speed == w.Speed) && (ls.Duplex == "" || ls.Duplex == w.Duplex)
+	if ls.Autoneg {
+		return sameModes(ls.Advertising, o.Advertising)
+	}
+	return (ls.Speed == 0 || o.Speed == 0 || ls.Speed == o.Speed) &&
+		(ls.Duplex == "" || o.Duplex == "" || ls.Duplex == o.Duplex)
+}
+
+// SameSettingsFor is SameSettings on a link wanted as w, o being what was
+// written for w or what the driver reported once it was: a driver may take
+// w another way — igb takes 1000/full forced as autonegotiation advertising
+// 1000/full alone. A forced w's speed and duplex stand for o's.
+func (ls LinkSettings) SameSettingsFor(o LinkSettings, w LinkWant) bool {
+	if !w.Autoneg {
+		o.Speed, o.Duplex = w.Speed, w.Duplex
+	}
+	return ls.SameSettings(o)
+}
+
+// Restorable reports whether ls, as read, can be written back: a link forced
+// at a speed or duplex the driver does not report cannot.
+func (ls LinkSettings) Restorable() bool {
+	return ls.Autoneg || ls.Speed != 0 && ls.Duplex != ""
 }
 
 // ---- ETHTOOL_GLINKSETTINGS / ETHTOOL_SLINKSETTINGS ----

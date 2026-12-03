@@ -1,12 +1,16 @@
 package netctl
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/unix"
 
 	"systemcore/internal/config"
@@ -95,13 +99,20 @@ func TestLinkSettingsRefused(t *testing.T) {
 	}{
 		{"no link settings", withLink(config.SettingInterface{}, true, 0, ""), "network.interface.eth2: its driver has no link settings, so it cannot be set to autoneg"},
 		{"no such mode", withLink(config.SettingInterface{}, true, 100, "half"), "network.interface.eth2: cannot be set to autoneg 100/half"},
-		{"refused", withLink(config.SettingInterface{}, false, 10, "full"), "network.interface.eth2: the driver refused 10/full forced"},
+		{"no such mode, forced", withLink(config.SettingInterface{}, false, 10, "full"), "network.interface.eth2: cannot be set to 10/full forced"},
+		{"refused", withLink(config.SettingInterface{}, false, 100, "full"), "network.interface.eth2: the driver refused 100/full forced: invalid argument"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tp := newTopo(t)
-			if tc.name != "no link settings" {
-				gigabit(tp, "eth2")
+			nic := func(tp *topo) {
+				if tc.name != "no link settings" {
+					gigabit(tp, "eth2")
+				}
+				if tc.name == "refused" {
+					tp.nl.Refuses("eth2", false, forcing(m100f))
+				}
 			}
+			tp := newTopo(t)
+			nic(tp)
 			ifc := tc.ifc
 			ifc.IPs = []string{"10.2.0.1/24"}
 			s := ifcs(map[string]config.SettingInterface{"eth2": ifc})
@@ -110,9 +121,7 @@ func TestLinkSettingsRefused(t *testing.T) {
 				t.Errorf("strict: %v", err)
 			}
 			tp2 := newTopo(t)
-			if tc.name != "no link settings" {
-				gigabit(tp2, "eth2")
-			}
+			nic(tp2)
 			if err := tp2.c.ReconcileInterfaces(context.Background(), s); !errors.Is(err, ErrRefused) {
 				t.Errorf("lenient: %v", err)
 			}
@@ -332,5 +341,383 @@ func TestForcedLinkPutBack(t *testing.T) {
 	}
 	if got := linkCalls(tp.nl.Calls()); !slices.Equal(got, []string{"link settings eth1 forced 100/full"}) {
 		t.Errorf("put back: %q", got)
+	}
+}
+
+// takenAsAutoneg gives device the link settings of an igb: a copper gigabit
+// NIC whose driver takes 1000/full forced as autonegotiation advertising
+// 1000/full alone.
+func takenAsAutoneg(tp *topo, device string) {
+	gigabit(tp, device)
+	tp.nl.TakesAsAutoneg(device, m1000f)
+}
+
+// linkSets converges s with c as a change does and returns the link
+// settings it set.
+func (tp *topo) linkSets(t *testing.T, c *Controller, s *config.Setting) []string {
+	t.Helper()
+	tp.nl.ResetCalls()
+	if err := c.ConvergeInterfaces(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	return linkCalls(tp.nl.Calls())
+}
+
+var (
+	forced1000 = ifcs(map[string]config.SettingInterface{"lan": withLink(config.SettingInterface{}, false, 1000, "full")})
+	one1000    = ifcs(map[string]config.SettingInterface{"lan": withLink(config.SettingInterface{}, true, 1000, "full")})
+	setForced  = []string{"link settings eth1 forced 1000/full"}
+)
+
+// TestTakenAsAutonegSetOnce: a driver that takes the setting another way is
+// set once, and then left alone by converges, another interface's change
+// among them.
+func TestTakenAsAutonegSetOnce(t *testing.T) {
+	tp := newTopo(t)
+	takenAsAutoneg(tp, "eth1")
+	if got := tp.linkSets(t, tp.c, forced1000); !slices.Equal(got, setForced) {
+		t.Fatalf("first: %q", got)
+	}
+	if ls, _ := tp.nl.LinkSettings("eth1"); !ls.Autoneg {
+		t.Fatalf("not taken as autoneg: %v", ls)
+	}
+	withVlan := func(ip string) *config.Setting {
+		return ifcs(map[string]config.SettingInterface{
+			"lan":  withLink(config.SettingInterface{}, false, 1000, "full"),
+			"v100": {Kind: config.KindVlan, Parent: "lan", VlanID: 100, IPs: []string{ip}},
+		})
+	}
+	for i, s := range []*config.Setting{forced1000, withVlan("10.100.0.1/24"), withVlan("10.100.0.2/24"), forced1000} {
+		if got := tp.linkSets(t, tp.c, s); len(got) != 0 {
+			t.Errorf("converge %d set it again: %q", i, got)
+		}
+	}
+	tp.nl.ResetCalls()
+	if err := tp.c.ReconcileInterfaces(context.Background(), forced1000); err != nil {
+		t.Fatal(err)
+	}
+	if got := linkCalls(tp.nl.Calls()); len(got) != 0 {
+		t.Errorf("reconcile set it again: %q", got)
+	}
+}
+
+// TestTakenAsAutonegPutBack: changed behind the daemon's back, it is set
+// back once.
+func TestTakenAsAutonegPutBack(t *testing.T) {
+	tp := newTopo(t)
+	takenAsAutoneg(tp, "eth1")
+	tp.converge(t, forced1000)
+	gigabit(tp, "eth1") // someone made it advertise every mode
+	tp.nl.TakesAsAutoneg("eth1", m1000f)
+	for i, want := range [][]string{setForced, nil} {
+		if got := tp.linkSets(t, tp.c, forced1000); !slices.Equal(got, want) {
+			t.Errorf("converge %d: %q", i, got)
+		}
+	}
+}
+
+// TestTakenAsAutonegMadeAgain: a device made again under the same name is
+// another, set once.
+func TestTakenAsAutonegMadeAgain(t *testing.T) {
+	tp := newTopo(t)
+	takenAsAutoneg(tp, "eth1")
+	tp.converge(t, forced1000)
+	tp.nl.RemoveLink("eth1")
+	tp.nl.AddLink("eth1")
+	takenAsAutoneg(tp, "eth1")
+	tp.nl.SetLinkSettingsOf("eth1", platform.LinkSettings{Autoneg: true, Speed: 1000, Duplex: platform.DuplexFull,
+		Supported: platform.MaskOf(m10h, m100f, m1000f), Advertising: platform.MaskOf(m1000f)})
+	for i, want := range [][]string{setForced, nil} {
+		if got := tp.linkSets(t, tp.c, forced1000); !slices.Equal(got, want) {
+			t.Errorf("converge %d: %q", i, got)
+		}
+	}
+}
+
+// TestTakenAsAutonegSettingChanged: from 1000/full forced to advertising
+// 1000/full alone, the NIC already is so; back the other way it is set once.
+func TestTakenAsAutonegSettingChanged(t *testing.T) {
+	tp := newTopo(t)
+	takenAsAutoneg(tp, "eth1")
+	tp.converge(t, forced1000)
+	if got := tp.linkSets(t, tp.c, one1000); len(got) != 0 {
+		t.Errorf("to one mode: %q", got)
+	}
+	for i, want := range [][]string{setForced, nil} {
+		if got := tp.linkSets(t, tp.c, forced1000); !slices.Equal(got, want) {
+			t.Errorf("back to forced, converge %d: %q", i, got)
+		}
+	}
+}
+
+// TestTakenAsAutonegStart: a start knows nothing of what it set before, so
+// it sets once.
+func TestTakenAsAutonegStart(t *testing.T) {
+	tp := newTopo(t)
+	takenAsAutoneg(tp, "eth1")
+	tp.converge(t, forced1000)
+	restarted := New(tp.p, tp.nl, tp.c.sc)
+	for i, want := range [][]string{setForced, nil} {
+		if got := tp.linkSets(t, restarted, forced1000); !slices.Equal(got, want) {
+			t.Errorf("start, converge %d: %q", i, got)
+		}
+	}
+}
+
+// TestTakenAsAutonegUnread: the settings not read back after the set,
+// nothing is kept, and the next converge sets it again.
+func TestTakenAsAutonegUnread(t *testing.T) {
+	tp := newTopo(t)
+	takenAsAutoneg(tp, "eth1")
+	tp.nl.FailReadBack("eth1", unix.EIO)
+	for i, want := range [][]string{setForced, setForced, nil} {
+		if got := tp.linkSets(t, tp.c, forced1000); !slices.Equal(got, want) {
+			t.Errorf("converge %d: %q", i, got)
+		}
+	}
+}
+
+// TestLinkSettingsSetLog: the line says what the driver reported when that
+// is not what was set, and only then.
+func TestLinkSettingsSetLog(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		nic      func(*topo, string)
+		s        *config.Setting
+		reported string
+	}{
+		{"taken as autoneg", takenAsAutoneg, forced1000, `"reported":"autoneg 1000/full"`},
+		{"forced", gigabit, ifcs(map[string]config.SettingInterface{"lan": withLink(config.SettingInterface{}, false, 100, "full")}), ""},
+		{"forced, unsaid", func(tp *topo, d string) { gigabit(tp, d); tp.nl.Unsaid(d) },
+			ifcs(map[string]config.SettingInterface{"lan": withLink(config.SettingInterface{}, false, 100, "full")}), ""},
+		{"one mode", gigabit, one1000, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tp := newTopo(t)
+			tc.nic(tp, "eth1")
+			var out bytes.Buffer
+			saved := log.Logger
+			log.Logger = zerolog.New(&out)
+			defer func() { log.Logger = saved }()
+			tp.converge(t, tc.s)
+			var line string
+			for l := range strings.Lines(out.String()) {
+				if strings.Contains(l, "netctl: link settings set") {
+					line = l
+				}
+			}
+			switch {
+			case line == "":
+				t.Fatalf("no line:\n%s", out.String())
+			case tc.reported == "" && strings.Contains(line, "reported"):
+				t.Errorf("reported as set, said otherwise: %s", line)
+			case tc.reported != "" && !strings.Contains(line, tc.reported):
+				t.Errorf("want %s: %s", tc.reported, line)
+			}
+		})
+	}
+}
+
+// forcing says whether link settings force m, for a driver that refuses it.
+func forcing(m platform.LinkMode) func(platform.LinkSettings) bool {
+	return func(ls platform.LinkSettings) bool {
+		return !ls.Autoneg && ls.Speed == m.Speed && ls.Duplex == m.Duplex
+	}
+}
+
+var (
+	m10f  = platform.LinkMode{Speed: 10, Duplex: platform.DuplexFull}
+	m100h = platform.LinkMode{Speed: 100, Duplex: platform.DuplexHalf}
+)
+
+// igbNIC gives device the link settings of .111's igb, autonegotiating
+// every mode it has, and returns them.
+func igbNIC(tp *topo, device string) platform.LinkSettings {
+	modes := platform.MaskOf(m10h, m10f, m100h, m100f, m1000f)
+	ls := platform.LinkSettings{Autoneg: true, Speed: 1000, Duplex: platform.DuplexFull, Supported: modes, Advertising: modes}
+	tp.nl.SetLinkSettingsOf(device, ls)
+	return ls
+}
+
+func lanLink(autoneg bool, speed int, duplex string) *config.Setting {
+	return ifcs(map[string]config.SettingInterface{"lan": withLink(config.SettingInterface{}, autoneg, speed, duplex)})
+}
+
+// asItWas fails t unless device's link settings are was's.
+func (tp *topo) asItWas(t *testing.T, device string, was platform.LinkSettings) {
+	t.Helper()
+	now, err := tp.nl.LinkSettings(device)
+	if err != nil || !now.SameSettings(was) {
+		t.Errorf("%s is %v, was %v (%v)", device, now, was, err)
+	}
+}
+
+// TestForcedNoSuchMode: a forced speed and duplex the NIC reports no mode
+// for is not sent to the driver.
+func TestForcedNoSuchMode(t *testing.T) {
+	for _, tc := range []struct {
+		speed  int
+		duplex string
+	}{{2500, "full"}, {1000, "half"}} {
+		tp := newTopo(t)
+		was := igbNIC(tp, "eth1")
+		err := tp.c.ConvergeInterfaces(context.Background(), lanLink(false, tc.speed, tc.duplex))
+		want := fmt.Sprintf("cannot be set to %d/%s forced: %d/%s: %v", tc.speed, tc.duplex, tc.speed, tc.duplex, platform.ErrNoLinkMode)
+		if !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), want) {
+			t.Errorf("%d/%s: %v", tc.speed, tc.duplex, err)
+		}
+		if got := linkCalls(tp.nl.Calls()); len(got) != 0 {
+			t.Errorf("%d/%s sent: %q", tc.speed, tc.duplex, got)
+		}
+		tp.asItWas(t, "eth1", was)
+	}
+}
+
+// TestForcedNoModesReported: a NIC that reports no modes — virtio, tun —
+// has a forced speed sent to its driver, which decides.
+func TestForcedNoModesReported(t *testing.T) {
+	tp := newTopo(t)
+	tp.nl.SetLinkSettingsOf("eth1", platform.LinkSettings{Autoneg: true})
+	tp.converge(t, lanLink(false, 2500, "full"))
+	if got := linkCalls(tp.nl.Calls()); !slices.Equal(got, []string{"link settings eth1 forced 2500/full"}) {
+		t.Errorf("calls %q", got)
+	}
+}
+
+// TestRefusedPutBack: a driver that turns autonegotiation off on its way to
+// refusing. The NIC is put back as it was, whatever the setting had before
+// — nothing, autoneg, forced unreported, forced taken as autoneg — and
+// the converge putting the old setting back sets nothing more.
+func TestRefusedPutBack(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		nic   func(*topo)
+		old   *config.Setting
+		calls []string
+	}{
+		{"no link setting", nil, ifcs(map[string]config.SettingInterface{"lan": {}}),
+			[]string{"link settings eth1 forced 100/full", "link settings eth1 autoneg [10/half 10/full 100/half 100/full 1000/full]"}},
+		{"autoneg", nil, lanLink(true, 0, ""),
+			[]string{"link settings eth1 forced 100/full", "link settings eth1 autoneg [10/half 10/full 100/half 100/full 1000/full]"}},
+		{"forced, unreported", func(tp *topo) { tp.nl.Unsaid("eth1") }, lanLink(false, 10, "half"),
+			[]string{"link settings eth1 forced 100/full"}},
+		{"forced, taken as autoneg", func(tp *topo) { tp.nl.TakesAsAutoneg("eth1", m1000f) }, lanLink(false, 1000, "full"),
+			[]string{"link settings eth1 forced 100/full", "link settings eth1 autoneg [1000/full]"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tp := newTopo(t)
+			igbNIC(tp, "eth1")
+			if tc.nic != nil {
+				tc.nic(tp)
+			}
+			tp.converge(t, tc.old)
+			was, _ := tp.nl.LinkSettings("eth1")
+			tp.nl.Refuses("eth1", true, forcing(m100f))
+			tp.nl.ResetCalls()
+			err := tp.c.ConvergeInterfaces(context.Background(), lanLink(false, 100, "full"))
+			if !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "the driver refused 100/full forced: invalid argument") ||
+				strings.Contains(err.Error(), "not back") {
+				t.Errorf("refused: %v", err)
+			}
+			if got := linkCalls(tp.nl.Calls()); !slices.Equal(got, tc.calls) {
+				t.Errorf("calls %q, want %q", got, tc.calls)
+			}
+			tp.asItWas(t, "eth1", was)
+			tp.nl.ResetCalls()
+			if err := tp.c.ConvergeInterfaces(platform.Restoring(context.Background()), tc.old); err != nil {
+				t.Fatal(err)
+			}
+			if got := linkCalls(tp.nl.Calls()); len(got) != 0 {
+				t.Errorf("putting the old setting back set it again: %q", got)
+			}
+		})
+	}
+}
+
+// TestRefusedUnchanged: a driver that refuses without changing a thing is
+// not written to again.
+func TestRefusedUnchanged(t *testing.T) {
+	tp := newTopo(t)
+	was := igbNIC(tp, "eth1")
+	tp.nl.Refuses("eth1", false, forcing(m100f))
+	if err := tp.c.ConvergeInterfaces(context.Background(), lanLink(false, 100, "full")); !errors.Is(err, ErrRefused) {
+		t.Errorf("refused: %v", err)
+	}
+	if got := linkCalls(tp.nl.Calls()); !slices.Equal(got, []string{"link settings eth1 forced 100/full"}) {
+		t.Errorf("calls %q", got)
+	}
+	tp.asItWas(t, "eth1", was)
+}
+
+// TestRefusedNotBack: the put back refused too. The error says the NIC is
+// not back as it was, a startup converge logs it as an ERROR, and nothing
+// is kept of the link.
+func TestRefusedNotBack(t *testing.T) {
+	refuseAll := func(platform.LinkSettings) bool { return true }
+	tp := newTopo(t)
+	igbNIC(tp, "eth1")
+	tp.converge(t, lanLink(true, 0, ""))
+	if _, ok := tp.c.linkSet["eth1"]; !ok {
+		t.Fatal("nothing kept before the change")
+	}
+	tp.nl.Refuses("eth1", true, refuseAll)
+	err := tp.c.ConvergeInterfaces(context.Background(), lanLink(false, 100, "full"))
+	if !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "the driver refused 100/full forced: invalid argument; the NIC is not back as it was (autoneg 10/half,10/full,100/half,100/full,1000/full): putting it back failed: invalid argument") {
+		t.Errorf("strict: %v", err)
+	}
+	if _, ok := tp.c.linkSet["eth1"]; ok {
+		t.Error("the link is still kept")
+	}
+
+	tp2 := newTopo(t)
+	igbNIC(tp2, "eth1")
+	tp2.nl.Refuses("eth1", true, refuseAll)
+	var out bytes.Buffer
+	saved := log.Logger
+	log.Logger = zerolog.New(&out)
+	defer func() { log.Logger = saved }()
+	if err := tp2.c.ReconcileInterfaces(context.Background(), lanLink(false, 100, "full")); !errors.Is(err, ErrRefused) {
+		t.Errorf("lenient: %v", err)
+	}
+	logged := false
+	for l := range strings.Lines(out.String()) {
+		logged = logged || strings.Contains(l, `"level":"error"`) && strings.Contains(l, "the NIC is not back as it was")
+	}
+	if !logged {
+		t.Errorf("no ERROR:\n%s", out.String())
+	}
+}
+
+// TestRefusedAtStart: the first converge, as at a start, refused: the NIC
+// is put back, the rest of the interface converged, the converge failed.
+func TestRefusedAtStart(t *testing.T) {
+	tp := newTopo(t)
+	was := igbNIC(tp, "eth1")
+	tp.nl.Refuses("eth1", true, forcing(m100f))
+	s := ifcs(map[string]config.SettingInterface{"lan": withLink(config.SettingInterface{IPs: []string{"10.1.0.1/24"}}, false, 100, "full")})
+	if err := tp.c.ReconcileInterfaces(context.Background(), s); !errors.Is(err, ErrRefused) {
+		t.Errorf("converge: %v", err)
+	}
+	tp.asItWas(t, "eth1", was)
+	if calls := tp.nl.Calls(); !slices.Contains(calls, "addr add eth1 10.1.0.1/24") || !slices.Contains(calls, "link up eth1") {
+		t.Errorf("the rest of the interface: %q", calls)
+	}
+}
+
+// TestRefusedForcedUnreported: forced at a speed the driver does not report,
+// there is nothing to write back; the driver leaving it so, nothing is
+// wrong but the refusal.
+func TestRefusedForcedUnreported(t *testing.T) {
+	tp := newTopo(t)
+	modes := platform.MaskOf(m10h, m10f, m100h, m100f, m1000f)
+	tp.nl.SetLinkSettingsOf("eth1", platform.LinkSettings{Speed: 10, Duplex: platform.DuplexHalf, Supported: modes})
+	tp.nl.Unsaid("eth1")
+	tp.nl.Refuses("eth1", true, forcing(m100f))
+	err := tp.c.ConvergeInterfaces(context.Background(), lanLink(false, 100, "full"))
+	if !errors.Is(err, ErrRefused) || strings.Contains(err.Error(), "not back") {
+		t.Errorf("refused: %v", err)
+	}
+	if got := linkCalls(tp.nl.Calls()); !slices.Equal(got, []string{"link settings eth1 forced 100/full"}) {
+		t.Errorf("calls %q", got)
 	}
 }
